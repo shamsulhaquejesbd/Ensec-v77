@@ -739,6 +739,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 <button
                   onClick={() => {
                     setShowUserMenu(false);
+                    setMyCurrentPassword('');
                     setMyNewPassword('');
                     setMyConfirmPassword('');
                     setMyPasswordFeedback(null);

@@ -3576,12 +3576,17 @@ export function createAppServer() {
       let dbSecret = existingHash || '';
       if (!dbSecret && serverSupabase) {
         try {
-          const { data } = await serverSupabase
-            .from('users')
-            .select('password')
-            .or(`uid.eq.${caller.id},email.eq.${caller.email}`)
-            .limit(1)
-            .maybeSingle();
+          let query = serverSupabase.from('users').select('password').limit(1);
+          if (/^u-sb-(\d+)$/i.test(String(caller.id))) {
+            const numId = Number(String(caller.id).replace(/^u-sb-/i, ''));
+            query = query.eq('id', numId);
+          } else {
+            const filters = [`uid.eq.${caller.id}`];
+            if (caller.email) filters.push(`email.eq.${caller.email}`);
+            if (caller.userId) filters.push(`user_id.eq.${caller.userId}`);
+            query = query.or(filters.join(','));
+          }
+          const { data } = await query.maybeSingle();
           dbSecret = String(data?.password || '');
         } catch {}
       }
@@ -3602,7 +3607,19 @@ export function createAppServer() {
           const numId = Number(targetUserId.replace(/^u-sb-/i, ''));
           await serverSupabase.from('users').update({ password: nextHash }).eq('id', numId);
         } else {
-          await serverSupabase.from('users').update({ password: nextHash }).eq('uid', targetUserId);
+          const { data: updatedRows } = await serverSupabase
+            .from('users')
+            .update({ password: nextHash })
+            .eq('uid', targetUserId)
+            .select('id');
+          if (!updatedRows || updatedRows.length === 0) {
+            const cached = serverUsersStore.get(targetUserId);
+            if (cached?.email) {
+              await serverSupabase.from('users').update({ password: nextHash }).eq('email', cached.email);
+            } else if (cached?.userId) {
+              await serverSupabase.from('users').update({ password: nextHash }).eq('user_id', cached.userId);
+            }
+          }
         }
       } catch {
         // Non-fatal
@@ -3930,11 +3947,34 @@ export function createAppServer() {
       try {
         if (/^u-sb-(\d+)$/i.test(targetId)) {
           const numId = Number(targetId.replace(/^u-sb-/i, ''));
-          await serverSupabase.from('users').update({ password: hashed }).eq('id', numId);
+          const { error: updateErr } = await serverSupabase
+            .from('users')
+            .update({ password: hashed })
+            .eq('id', numId);
+          if (updateErr) {
+            return res.status(500).json({ error: updateErr.message || 'Failed to persist new password.' });
+          }
         } else {
-          await serverSupabase.from('users').update({ password: hashed }).eq('uid', targetId);
+          const { data: updatedRows, error: updateErr } = await serverSupabase
+            .from('users')
+            .update({ password: hashed })
+            .eq('uid', targetId)
+            .select('id');
+          if (updateErr) {
+            return res.status(500).json({ error: updateErr.message || 'Failed to persist new password.' });
+          }
+          if (!updatedRows || updatedRows.length === 0) {
+            const cached = serverUsersStore.get(targetId);
+            if (cached?.email) {
+              await serverSupabase.from('users').update({ password: hashed }).eq('email', cached.email);
+            } else if (cached?.userId) {
+              await serverSupabase.from('users').update({ password: hashed }).eq('user_id', cached.userId);
+            }
+          }
         }
-      } catch {}
+      } catch (err: any) {
+        return res.status(500).json({ error: err?.message || 'Failed to persist new password.' });
+      }
     }
     return res.json({ ok: true });
   });

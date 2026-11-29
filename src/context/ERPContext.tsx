@@ -18160,14 +18160,14 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         (u.email && u.email.toLowerCase() === userId.toLowerCase())
     );
     const targetId = targetUser?.id || userId;
-    const isSelf = String(currentUser?.id) === String(targetId);
+    const isSelfServiceChange = currentPassword !== undefined;
 
     try {
-      const endpoint = isSelf
+      const endpoint = isSelfServiceChange
         ? '/api/auth/change-password'
         : `/api/users/${encodeURIComponent(targetId)}/reset-password`;
-      const payload = isSelf
-        ? { targetUserId: targetId, currentPassword: currentPassword || '', newPassword: cleanPassword }
+      const payload = isSelfServiceChange
+        ? { targetUserId: targetId, currentPassword, newPassword: cleanPassword }
         : { password: cleanPassword };
 
       const resp = await fetch(endpoint, {
