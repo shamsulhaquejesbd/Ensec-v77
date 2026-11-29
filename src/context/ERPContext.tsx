@@ -1327,8 +1327,13 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const [currentUser, setCurrentUser] = useState<User>(GUEST_USER);
   const [isAuthenticated, setIsAuthenticated] = useState<boolean>(false);
+  const isAuthenticatedRef = useRef<boolean>(false);
   const [erpSessionToken, setErpSessionToken] = useState<string | null>(null);
   const erpSessionTokenRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    isAuthenticatedRef.current = isAuthenticated;
+  }, [isAuthenticated]);
 
   useEffect(() => {
     erpSessionTokenRef.current = erpSessionToken;
@@ -1403,6 +1408,10 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         if (typeof data.supabaseConfigured === 'boolean') {
           setServerSupabaseAvailable(data.supabaseConfigured);
         }
+        if (data?.token) {
+          erpSessionTokenRef.current = String(data.token);
+          setErpSessionToken(String(data.token));
+        }
         const safeUser: User = {
           ...data.user,
           password: '',
@@ -1411,6 +1420,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             permissions: data.user.permissions,
           }),
         };
+        isAuthenticatedRef.current = true;
         setCurrentUser(safeUser);
         setIsAuthenticated(true);
       } catch {
@@ -1457,6 +1467,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       erpSessionTokenRef.current = token;
       setErpSessionToken(token);
     }
+    isAuthenticatedRef.current = true;
     setCurrentUser(safeUser);
     setIsAuthenticated(true);
   };
@@ -1471,6 +1482,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         body: JSON.stringify(tokenToRevoke ? { token: tokenToRevoke } : {}),
       }).catch(() => {});
     }
+    isAuthenticatedRef.current = false;
     erpSessionTokenRef.current = null;
     setErpSessionToken(null);
     setIsAuthenticated(false);
@@ -7116,6 +7128,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const refreshAllBasicData = async () => {
+    if (!isAuthenticatedRef.current && !erpSessionTokenRef.current) return;
     await Promise.allSettled([
       refreshUsers(),
       refreshWarehouses(),
@@ -7255,9 +7268,11 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
       } catch {}
     }
-    if (isAuthenticated) {
-      refreshAllBasicData();
-    }
+  }, []);
+
+  useEffect(() => {
+    if (!isAuthenticated) return;
+    refreshAllBasicData();
 
     // Setup Supabase Realtime listener for live database synchronization
     const sb = getSupabase();
@@ -7534,7 +7549,9 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
 
     const handleConfigChange = () => {
-      refreshAllBasicData();
+      if (isAuthenticatedRef.current) {
+        refreshAllBasicData();
+      }
     };
     if (typeof window !== 'undefined') {
       window.addEventListener('ensec-supabase-config-changed', handleConfigChange);
@@ -7575,7 +7592,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
       };
     }
-  }, []);
+  }, [isAuthenticated, erpSessionToken]);
 
   const addRawMaterialCategory = async (
     catData: Omit<RawMaterialCategory, 'id'>

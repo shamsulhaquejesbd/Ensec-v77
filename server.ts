@@ -3673,8 +3673,10 @@ export function createAppServer() {
       });
     }
     const employee = await resolveEmployeeProfileForCaller(caller);
+    const activeToken = extractSessionTokenFromRequest(req);
     return res.status(200).json({
       authenticated: true,
+      token: activeToken || undefined,
       user: stripSensitiveUserFields(caller),
       employee,
       supabaseConfigured: Boolean(serverSupabase),
@@ -4008,32 +4010,48 @@ export function createAppServer() {
   app.all('/api/supabase-proxy/*', async (req, res) => {
     const caller = await resolveRequestUser(req);
     if (!caller) {
-      return res.status(401).json({ error: 'Authentication required.' });
+      return res.status(401).json({
+        error: 'Authentication required.',
+        message: 'Authentication required.',
+      });
     }
 
     const rawSuffix = req.originalUrl.replace(/^\/api\/supabase-proxy/, '');
-    if (!rawSuffix.startsWith('/rest/v1/') || rawSuffix.includes('..') || rawSuffix.includes('@')) {
-      return res.status(403).json({ error: 'Only allowlisted REST table endpoints are permitted.' });
+    const [pathOnly] = rawSuffix.split('?');
+    if (!rawSuffix.startsWith('/rest/v1/') || pathOnly.includes('..') || pathOnly.includes('@')) {
+      return res.status(403).json({
+        error: 'Only allowlisted REST table endpoints are permitted.',
+        message: 'Only allowlisted REST table endpoints are permitted.',
+      });
     }
 
-    const [pathOnly] = rawSuffix.split('?');
     const tableMatch = pathOnly.match(/^\/rest\/v1\/([a-z0-9_]+)(?:\/.*)?$/i);
     if (!tableMatch) {
-      return res.status(403).json({ error: 'Invalid database resource path.' });
+      return res.status(403).json({
+        error: 'Invalid database resource path.',
+        message: 'Invalid database resource path.',
+      });
     }
     const tableName = tableMatch[1].toLowerCase();
     if (!ALLOWED_SUPABASE_PROXY_TABLES.has(tableName)) {
-      return res.status(403).json({ error: `Table "${tableName}" is not permitted via proxy.` });
+      return res.status(403).json({
+        error: `Table "${tableName}" is not permitted via proxy.`,
+        message: `Table "${tableName}" is not permitted via proxy.`,
+      });
     }
 
     const method = req.method.toUpperCase();
     if (tableName === 'users' && !isAdminOrUserManager(caller)) {
-      return res.status(403).json({ error: 'Forbidden: Users table access requires administrator privileges.' });
+      return res.status(403).json({
+        error: 'Forbidden: Users table access requires administrator privileges.',
+        message: 'Forbidden: Users table access requires administrator privileges.',
+      });
     }
 
     if (!SUPABASE_URL || !SUPABASE_KEY) {
       return res.status(503).json({
         error: 'Supabase is not configured on the server.',
+        message: 'Supabase is not configured on the server.',
       });
     }
 
@@ -4090,6 +4108,9 @@ export function createAppServer() {
       if (contentRange) {
         res.setHeader('Content-Range', contentRange);
       }
+      if (upstream.status === 204 || method === 'HEAD') {
+        return res.status(upstream.status).end();
+      }
       res.setHeader('Content-Type', contentType);
 
       const text = await upstream.text();
@@ -4103,8 +4124,10 @@ export function createAppServer() {
       }
       return res.status(upstream.status).send(text);
     } catch (err: any) {
+      const msg = err?.message || 'Supabase proxy request failed.';
       return res.status(502).json({
-        error: err?.message || 'Supabase proxy request failed.',
+        error: msg,
+        message: msg,
       });
     }
   });
