@@ -12449,8 +12449,8 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       (c) => c.productionOrderId === productionOrderId || c.orderNumber === orderNumber
     );
 
-    const acceptedQty = params.acceptedQty ?? (order?.completedQty || order?.plannedQty || 50);
-    const rejectedQty = params.rejectedQty ?? 0;
+    const acceptedQty = Number(params.acceptedQty ?? (order?.completedQty || order?.plannedQty || 50)) || 0;
+    const rejectedQty = Number(params.rejectedQty ?? 0) || 0;
     const unitCost = costRecord
       ? costRecord.unitProductionCostBDT
       : params.unitProductionCost || order?.costPerUnitBDT || 80000;
@@ -12458,27 +12458,42 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       ? costRecord.totalProductionCostBDT
       : params.totalProductionCost || (unitCost * acceptedQty);
 
+    const orderModelLower = (order?.model || '').trim().toLowerCase();
+    const orderNameLower = (order?.productName || '').trim().toLowerCase();
+    const matchedProd = products.find(
+      (p) =>
+        (order?.productId && String(p.id) === String(order.productId)) ||
+        (orderModelLower &&
+          (p.model?.trim().toLowerCase() === orderModelLower ||
+            p.code?.trim().toLowerCase() === orderModelLower)) ||
+        (orderNameLower && p.name?.trim().toLowerCase() === orderNameLower)
+    );
+    const resolvedProductId = matchedProd?.id || order?.productId || '';
+    const resolvedProductCode = matchedProd?.code || order?.model || '';
+    const resolvedProductName = matchedProd?.name || order?.productName || '';
+    const resolvedModel = matchedProd?.model || order?.model || resolvedProductCode;
+
     const year = new Date().getFullYear();
     const receiptNo = `FGR-${year}-${Math.floor(1000 + Math.random() * 9000)}`;
-    const targetWh = warehouses.find((w) => w.id === params.warehouseId) || warehouses[0];
+    const targetWh = warehouses.find((w) => String(w.id) === String(params.warehouseId)) || warehouses[0];
 
     const fgReceipt: FinishedGoodsProductionReceipt = {
       id: `fgr-${Date.now()}`,
       receiptNumber: receiptNo,
       productionOrderId,
       productionOrderNumber: orderNumber,
-      productId: order?.productId || '17',
-      productCode: 'ENS-PROD-001',
-      productName: order?.productName || 'EN64V142AH',
-      model: order?.model || 'EN64V142AH',
+      productId: resolvedProductId,
+      productCode: resolvedProductCode,
+      productName: resolvedProductName,
+      model: resolvedModel,
       producedQty: acceptedQty + rejectedQty,
       acceptedQty,
       rejectedQty,
       totalProductionCostBDT: totalCost,
       unitProductionCostBDT: unitCost,
       productionBatchNumber: order?.batchNumber || params.productionBatchNumber || 'KUS-B2610-01',
-      warehouseId: targetWh.id,
-      warehouseName: targetWh.name,
+      warehouseId: targetWh?.id || '',
+      warehouseName: targetWh?.name || '',
       receiveDate: new Date().toISOString().substring(0, 10),
       receivedBy: currentUser.name,
       valuationTotalBDT: Math.round(acceptedQty * unitCost * 100) / 100,
@@ -12489,29 +12504,31 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     setFinishedGoodsProductionReceipts((prev) => [fgReceipt, ...prev]);
 
-    setWarehouses((prev) =>
-      prev.map((wh) =>
-        wh.id === targetWh.id
-          ? { ...wh, currentStockUnits: (wh.currentStockUnits || 0) + params.acceptedQty }
-          : wh
-      )
-    );
+    if (targetWh) {
+      setWarehouses((prev) =>
+        prev.map((wh) =>
+          wh.id === targetWh.id
+            ? { ...wh, currentStockUnits: (wh.currentStockUnits || 0) + acceptedQty }
+            : wh
+        )
+      );
+    }
 
     const newLedger: StockLedgerEntry = {
       id: `sl-${Date.now()}`,
       date: new Date().toISOString().substring(0, 10),
-      warehouseId: targetWh.id,
-      warehouseName: targetWh.name,
-      productId: order?.productId || '17',
-      productName: order?.productName || 'EN64V142AH',
+      warehouseId: targetWh?.id || '',
+      warehouseName: targetWh?.name || '',
+      productId: resolvedProductId,
+      productName: resolvedProductName,
       batchNumber: order?.batchNumber || 'KUS-B2610-01',
       transactionType: 'Production Receive',
       referenceNo: receiptNo,
-      qtyIn: params.acceptedQty,
+      qtyIn: acceptedQty,
       qtyOut: 0,
-      balanceQty: params.acceptedQty,
+      balanceQty: acceptedQty,
       unitCostBDT: Math.round(unitCost),
-      totalCostBDT: Math.round(params.acceptedQty * unitCost),
+      totalCostBDT: Math.round(acceptedQty * unitCost),
     };
     setStockLedger((prev) => [newLedger, ...prev]);
 
@@ -12521,7 +12538,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           ? {
               ...po,
               status: 'Completed',
-              completedQty: params.acceptedQty,
+              completedQty: acceptedQty,
               fgReceivingStatus: 'Fully Received',
               receivedFgQty: acceptedQty,
               remainingFgQty: 0,
@@ -12535,7 +12552,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       try {
         const updatePayload: any = {
           status: 'Completed',
-          completed_qty: params.acceptedQty,
+          completed_qty: acceptedQty,
           updated_at: new Date().toISOString(),
         };
         const isNumeric = /^\d+$/.test(productionOrderId);
@@ -12551,8 +12568,8 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     addAuditLog(
       'FINISHED_GOODS_RECEIVED_FROM_PRODUCTION',
-      targetWh.name,
-      `Received ${params.acceptedQty} finished goods from ${orderNumber} into ${targetWh.name}. Valuated at calculated production cost BDT ${unitCost.toLocaleString()}/unit.`
+      targetWh?.name || 'Warehouse',
+      `Received ${acceptedQty} finished goods from ${orderNumber} into ${targetWh?.name || 'Warehouse'}. Valuated at calculated production cost BDT ${unitCost.toLocaleString()}/unit.`
     );
 
     return fgReceipt;
@@ -12635,38 +12652,64 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       };
     }
 
-    // 2. Resolve database foreign key IDs for Product and Warehouse
+    // 2. Resolve database foreign key IDs and canonical metadata for Product and Warehouse
+    const paramCodeLower = (params.productCode || '').trim().toLowerCase();
+    const orderModelLower = (order.model || '').trim().toLowerCase();
+    const paramNameLower = (params.productName || '').trim().toLowerCase();
+    const orderNameLower = (order.productName || '').trim().toLowerCase();
+
+    const matchedProd = products.find(
+      (p) =>
+        (order.productId && String(p.id) === String(order.productId)) ||
+        (paramCodeLower &&
+          (p.code?.trim().toLowerCase() === paramCodeLower ||
+            p.model?.trim().toLowerCase() === paramCodeLower)) ||
+        (orderModelLower &&
+          (p.model?.trim().toLowerCase() === orderModelLower ||
+            p.code?.trim().toLowerCase() === orderModelLower)) ||
+        (paramNameLower && p.name?.trim().toLowerCase() === paramNameLower) ||
+        (orderNameLower && p.name?.trim().toLowerCase() === orderNameLower)
+    );
+
     let prodDbId: number | null = null;
-    if (order.productId && !isNaN(Number(order.productId)) && Number(order.productId) > 0) {
+    if (matchedProd && !isNaN(Number(matchedProd.id)) && Number(matchedProd.id) > 0) {
+      prodDbId = Number(matchedProd.id);
+    } else if (order.productId && !isNaN(Number(order.productId)) && Number(order.productId) > 0) {
       prodDbId = Number(order.productId);
-    } else {
-      const matchedProd = products.find(
-        (p) =>
-          p.id === order.productId ||
-          (params.productCode && p.code === params.productCode) ||
-          (params.productName && p.name.trim().toLowerCase() === params.productName.trim().toLowerCase())
-      );
-      if (matchedProd && !isNaN(Number(matchedProd.id)) && Number(matchedProd.id) > 0) {
-        prodDbId = Number(matchedProd.id);
-      }
     }
 
     if (!prodDbId && sb) {
       try {
-        const { data: pRows } = await sb
-          .from('products')
-          .select('id')
-          .or(`code.eq.${params.productCode},name.eq.${params.productName}`)
-          .limit(1);
-        if (pRows && pRows[0]?.id) {
-          prodDbId = Number(pRows[0].id);
+        const filters = [
+          params.productCode ? `code.eq.${params.productCode}` : '',
+          params.productCode ? `model.eq.${params.productCode}` : '',
+          order.model ? `model.eq.${order.model}` : '',
+          params.productName ? `name.eq.${params.productName}` : '',
+          order.productName ? `name.eq.${order.productName}` : '',
+        ]
+          .filter(Boolean)
+          .join(',');
+        if (filters) {
+          const { data: pRows } = await sb
+            .from('products')
+            .select('id')
+            .or(filters)
+            .limit(1);
+          if (pRows && pRows[0]?.id) {
+            prodDbId = Number(pRows[0].id);
+          }
         }
       } catch {}
     }
 
+    const resolvedProductId = String(prodDbId || matchedProd?.id || order.productId || '');
+    const resolvedProductCode = matchedProd?.code || params.productCode || order.model || '';
+    const resolvedProductName = matchedProd?.name || params.productName || order.productName || '';
+    const resolvedModel = matchedProd?.model || order.model || resolvedProductCode;
+
     let whDbId: number | null = null;
     const targetWhObj =
-      warehouses.find((w) => w.id === params.warehouseId) ||
+      warehouses.find((w) => String(w.id) === String(params.warehouseId)) ||
       warehouses.find(
         (w) => params.warehouseName && w.name.trim().toLowerCase() === params.warehouseName.trim().toLowerCase()
       ) ||
@@ -12683,13 +12726,16 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         const { data: whRows } = await sb
           .from('warehouses')
           .select('id')
-          .ilike('name', `%${(params.warehouseName || 'Kushtia').trim()}%`)
+          .ilike('name', `%${(params.warehouseName || targetWhObj?.name || 'Kushtia').trim()}%`)
           .limit(1);
         if (whRows && whRows[0]?.id) {
           whDbId = Number(whRows[0].id);
         }
       } catch {}
     }
+
+    const resolvedWarehouseId = String(whDbId || targetWhObj?.id || params.warehouseId || '');
+    const resolvedWarehouseName = targetWhObj?.name || params.warehouseName || 'Kushtia Plant';
 
     // Ensure unique MRR / Receipt Number
     let effectiveMrrNumber = params.mrrNumber;
@@ -12707,6 +12753,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
 
     let createdDbReceiptId: string | undefined;
+    let cidSyncSucceeded = false;
 
     // 3. Commit Database Transaction to Supabase
     if (sb) {
@@ -12716,9 +12763,9 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         production_order_id: String(order.id),
         production_order_number: order.orderNumber || String(order.id),
         product_id: prodDbId,
-        product_code: params.productCode,
-        product_name: params.productName,
-        model: order.model || params.productCode,
+        product_code: resolvedProductCode,
+        product_name: resolvedProductName,
+        model: resolvedModel,
         produced_qty: totalOrderQty,
         accepted_qty: params.receivedQty,
         rejected_qty: 0,
@@ -12726,7 +12773,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         unit_production_cost_bdt: params.unitCostBDT,
         production_batch_number: params.batchNumber,
         warehouse_id: whDbId,
-        warehouse_name: params.warehouseName || targetWhObj?.name || 'Kushtia Plant',
+        warehouse_name: resolvedWarehouseName,
         receive_date: params.receiptDate,
         received_by: params.receivedBy,
         valuation_total_bdt: params.totalCostBDT,
@@ -12761,7 +12808,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           source_type: 'Kushtia Manufacturing Plant',
           source_location: 'Kushtia Factory - Main Plant Bay 3',
           warehouse_id: whDbId,
-          target_warehouse_name: params.warehouseName || targetWhObj?.name || 'Central Warehouse',
+          target_warehouse_name: resolvedWarehouseName,
           challan_number: params.challanNumber || `CHAL-PLANT-${order.orderNumber}`,
           gate_pass_number: params.gatePassNumber || null,
           carrier_vehicle_no: params.carrierVehicleNo || null,
@@ -12780,25 +12827,57 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           notes: `Production Order #${order.orderNumber}`,
         };
 
+        let dbCidId: any = null;
         const { data: cidRows, error: cidError } = await sb
           .from('stock_cid_receipts')
           .upsert(cidPayload, { onConflict: 'mrr_number' })
           .select();
 
-        if (cidError) {
-          console.warn('Supabase stock_cid_receipts upsert notice:', cidError.message);
+        if (!cidError && cidRows?.[0]?.id) {
+          dbCidId = cidRows[0].id;
+        } else {
+          if (cidError) {
+            console.warn('Supabase stock_cid_receipts upsert notice (falling back to select/insert):', cidError.message);
+          }
+          const { data: existingCid } = await sb
+            .from('stock_cid_receipts')
+            .select('id')
+            .eq('mrr_number', effectiveMrrNumber)
+            .maybeSingle();
+
+          if (existingCid?.id) {
+            const { data: updRows, error: updErr } = await sb
+              .from('stock_cid_receipts')
+              .update(cidPayload)
+              .eq('id', existingCid.id)
+              .select();
+            if (!updErr && updRows?.[0]?.id) {
+              dbCidId = updRows[0].id;
+            } else {
+              dbCidId = existingCid.id;
+            }
+          } else {
+            const { data: insRows, error: insErr } = await sb
+              .from('stock_cid_receipts')
+              .insert([cidPayload])
+              .select();
+            if (!insErr && insRows?.[0]?.id) {
+              dbCidId = insRows[0].id;
+            } else if (insErr) {
+              console.warn('Supabase stock_cid_receipts fallback insert notice:', insErr.message);
+            }
+          }
         }
 
-        const dbCidId = cidRows?.[0]?.id;
         if (dbCidId) {
           const itemPayload = {
             receipt_id: dbCidId,
             mrr_number: effectiveMrrNumber,
             product_id: prodDbId,
-            product_code: params.productCode,
-            product_name: params.productName,
-            sku: params.productCode,
-            category: 'Finished Goods Lithium Battery',
+            product_code: resolvedProductCode,
+            product_name: resolvedProductName,
+            sku: resolvedProductCode,
+            category: matchedProd?.category || 'Finished Goods Lithium Battery',
             batch_number: params.batchNumber,
             serial_range: `SN-${params.batchNumber}-001..${String(params.receivedQty).padStart(3, '0')}`,
             received_qty: params.receivedQty,
@@ -12810,7 +12889,12 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           };
 
           await sb.from('stock_cid_receipt_items').delete().eq('receipt_id', dbCidId);
-          await sb.from('stock_cid_receipt_items').insert([itemPayload]);
+          const { error: itemErr } = await sb.from('stock_cid_receipt_items').insert([itemPayload]);
+          if (itemErr) {
+            console.warn('Supabase stock_cid_receipt_items insert notice:', itemErr.message);
+          } else {
+            cidSyncSucceeded = true;
+          }
         }
       } catch (cidSyncErr) {
         console.warn('Supabase stock_cid_receipts sync notice:', cidSyncErr);
@@ -12844,12 +12928,12 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               {
                 warehouse_id: whDbId,
                 warehouse_code: targetWhObj?.code || null,
-                warehouse_name: params.warehouseName || targetWhObj?.name,
+                warehouse_name: resolvedWarehouseName,
                 product_id: prodDbId,
-                product_code: params.productCode,
-                product_name: params.productName,
-                sku: params.productCode,
-                category: 'Finished Goods Lithium Battery',
+                product_code: resolvedProductCode,
+                product_name: resolvedProductName,
+                sku: resolvedProductCode,
+                category: matchedProd?.category || 'Finished Goods Lithium Battery',
                 batch_number: params.batchNumber,
                 rack_location: params.rackLocation || 'Bay A / Finished Goods Bay 01',
                 quantity_on_hand: params.receivedQty,
@@ -12918,8 +13002,8 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       receivedQty: params.receivedQty,
       unitCostBDT: params.unitCostBDT,
       totalCostBDT: params.totalCostBDT,
-      warehouseId: String(whDbId || params.warehouseId),
-      warehouseName: params.warehouseName,
+      warehouseId: resolvedWarehouseId,
+      warehouseName: resolvedWarehouseName,
       receivedBy: params.receivedBy,
       receivedAt: new Date().toISOString(),
     };
@@ -12952,18 +13036,18 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       receiptNumber: effectiveMrrNumber,
       productionOrderId: String(order.id),
       productionOrderNumber: order.orderNumber || String(order.id),
-      productId: String(prodDbId || order.productId || '5'),
-      productCode: params.productCode,
-      productName: params.productName,
-      model: order.model || params.productCode,
+      productId: resolvedProductId,
+      productCode: resolvedProductCode,
+      productName: resolvedProductName,
+      model: resolvedModel,
       producedQty: totalOrderQty,
       acceptedQty: params.receivedQty,
       rejectedQty: 0,
       totalProductionCostBDT: params.totalCostBDT,
       unitProductionCostBDT: params.unitCostBDT,
       productionBatchNumber: params.batchNumber,
-      warehouseId: String(whDbId || params.warehouseId),
-      warehouseName: params.warehouseName,
+      warehouseId: resolvedWarehouseId,
+      warehouseName: resolvedWarehouseName,
       receiveDate: params.receiptDate,
       receivedBy: params.receivedBy,
       valuationTotalBDT: params.totalCostBDT,
@@ -12984,7 +13068,9 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     setWarehouses((prev) => {
       const updated = prev.map((wh) =>
-        wh.id === params.warehouseId || (whDbId && Number(wh.id) === whDbId)
+        String(wh.id) === resolvedWarehouseId ||
+        String(wh.id) === String(params.warehouseId) ||
+        (whDbId && Number(wh.id) === whDbId)
           ? { ...wh, currentStockUnits: (wh.currentStockUnits || 0) + params.receivedQty }
           : wh
       );
@@ -12999,10 +13085,10 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const newLedger: StockLedgerEntry = {
       id: `sl-fg-${Date.now()}`,
       date: params.receiptDate,
-      warehouseId: String(whDbId || params.warehouseId),
-      warehouseName: params.warehouseName,
-      productId: String(prodDbId || order.productId || '5'),
-      productName: params.productName,
+      warehouseId: resolvedWarehouseId,
+      warehouseName: resolvedWarehouseName,
+      productId: resolvedProductId,
+      productName: resolvedProductName,
       batchNumber: params.batchNumber,
       transactionType: 'Production Receive',
       referenceNo: effectiveMrrNumber,
@@ -13027,8 +13113,8 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       id: `cid-mrr-${Date.now()}`,
       mrrNumber: effectiveMrrNumber,
       receiptDate: params.receiptDate,
-      warehouseId: String(whDbId || params.warehouseId),
-      warehouseName: params.warehouseName,
+      warehouseId: resolvedWarehouseId,
+      warehouseName: resolvedWarehouseName,
       sourceType: 'Kushtia Manufacturing Plant',
       challanNumber: params.challanNumber || `CHAL-PLANT-${order.orderNumber}`,
       gatePassNumber: params.gatePassNumber || '',
@@ -13042,10 +13128,10 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       items: [
         {
           id: `item-${Date.now()}-0`,
-          productId: String(prodDbId || order.productId || '5'),
-          productName: params.productName,
-          sku: params.productCode,
-          category: 'Finished Goods Lithium Battery',
+          productId: resolvedProductId,
+          productName: resolvedProductName,
+          sku: resolvedProductCode,
+          category: matchedProd?.category || 'Finished Goods Lithium Battery',
           batchNumber: params.batchNumber,
           serialRange: `SN-${params.batchNumber}-001..${String(params.receivedQty).padStart(3, '0')}`,
           receivedQty: params.receivedQty,
@@ -13076,15 +13162,16 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     addAuditLog(
       'FINISHED_GOODS_RECEIVED_FROM_PRODUCTION',
-      params.warehouseName,
-      `Received ${params.receivedQty} finished goods from ${order.orderNumber} (Batch ${params.batchNumber}) into ${params.warehouseName}. Unit Cost: BDT ${params.unitCostBDT.toLocaleString()} (Total BDT ${params.totalCostBDT.toLocaleString()}). FG Status: ${newFgStatus}. MRR: ${effectiveMrrNumber}.`
+      resolvedWarehouseName,
+      `Received ${params.receivedQty} finished goods from ${order.orderNumber} (Batch ${params.batchNumber}) into ${resolvedWarehouseName}. Unit Cost: BDT ${params.unitCostBDT.toLocaleString()} (Total BDT ${params.totalCostBDT.toLocaleString()}). FG Status: ${newFgStatus}. MRR: ${effectiveMrrNumber}.`
     );
 
     // Asynchronously refresh in background to ensure zero divergence
-    setTimeout(() => {
-      refreshCIDStockReceipts();
-      refreshWarehouses();
-    }, 100);
+    void refreshFinishedGoodsReceipts();
+    void refreshWarehouses();
+    if (cidSyncSucceeded) {
+      void refreshCIDStockReceipts();
+    }
 
     return { success: true, receiptId: fgReceipt.id };
   };

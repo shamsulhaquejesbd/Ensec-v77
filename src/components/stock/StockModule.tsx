@@ -271,7 +271,20 @@ export const StockModule: React.FC<StockModuleProps> = ({
     const actualUnitCost = costRecord.unitProductionCostBDT ?? costRecord.unitProductionCost ?? (order.costPerUnitBDT || 80000);
     const actualTotalCost = costRecord.totalProductionCostBDT ?? costRecord.totalProductionCost ?? (order.totalProductionCostBDT || 4000000);
 
-    const prod = products.find((p) => p.id === order.productId || p.code === order.model) || products[0];
+    const orderModelLower = (order.model || '').trim().toLowerCase();
+    const orderNameLower = (order.productName || '').trim().toLowerCase();
+    const prod = products.find(
+      (p) =>
+        (order.productId && String(p.id) === String(order.productId)) ||
+        (orderModelLower &&
+          (p.code?.trim().toLowerCase() === orderModelLower ||
+            p.model?.trim().toLowerCase() === orderModelLower)) ||
+        (orderNameLower && p.name?.trim().toLowerCase() === orderNameLower)
+    );
+    const resolvedProductId = prod?.id || order.productId || '';
+    const resolvedProductName = prod?.name || order.productName || '';
+    const resolvedProductCode = prod?.code || order.model || prod?.model || '';
+
     const totalProdQty = Number(order.completedQty || order.plannedQty || 0);
     const alreadyReceived = Number(order.receivedFgQty || 0);
     const availableQty = Math.max(0, totalProdQty - alreadyReceived);
@@ -285,8 +298,8 @@ export const StockModule: React.FC<StockModuleProps> = ({
     setProductionCostingDetails({
       orderNumber: order.orderNumber || order.id,
       batchNumber: order.batchNumber || 'N/A',
-      productName: prod?.name || order.productName || 'EN64V142AH Lithium Battery',
-      productCode: prod?.code || order.model || 'ENS-PROD-001',
+      productName: resolvedProductName,
+      productCode: resolvedProductCode,
       productionDate: order.date || order.manufacturingDate || order.startDate || new Date().toISOString().substring(0, 10),
       totalProductionQty: totalProdQty,
       availableQty,
@@ -305,9 +318,9 @@ export const StockModule: React.FC<StockModuleProps> = ({
 
     setFormItems([
       {
-        productId: prod?.id || order.productId || '5',
-        productName: prod?.name || order.productName || 'EN64V142AH Lithium Battery',
-        sku: prod?.code || order.model || 'ENS-PROD-001',
+        productId: resolvedProductId,
+        productName: resolvedProductName,
+        sku: resolvedProductCode,
         category: prod?.category || 'Finished Goods Lithium Battery',
         batchNumber: order.batchNumber || 'KUS-B2610-01',
         serialRange: `SN-${order.batchNumber || 'BAT'}-001..${String(availableQty || 1).padStart(3, '0')}`,
@@ -323,7 +336,7 @@ export const StockModule: React.FC<StockModuleProps> = ({
 
   // Auto-load pending FG receive order when directed from ManufacturingModule
   useEffect(() => {
-    if (pendingFgReceiveOrderId) {
+    if (pendingFgReceiveOrderId && productionOrders.length > 0) {
       setCurrentTab('stock-cid-receive');
       setCidViewMode('form');
       handleSelectProductionOrder(pendingFgReceiveOrderId);
@@ -331,7 +344,7 @@ export const StockModule: React.FC<StockModuleProps> = ({
         setPendingFgReceiveOrderId(null);
       }
     }
-  }, [pendingFgReceiveOrderId, productionOrders]);
+  }, [pendingFgReceiveOrderId, productionOrders, products]);
 
 
   const handleProductSelect = (index: number, prodId: string) => {

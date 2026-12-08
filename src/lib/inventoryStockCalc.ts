@@ -1,5 +1,6 @@
 import type {
   CIDStockReceipt,
+  FinishedGoodsProductionReceipt,
   OpeningStockRecord,
   PrimaryReturnRecord,
   Product,
@@ -15,11 +16,118 @@ export interface InventoryStockLedgerSources {
   warehouses: Warehouse[];
   openingStockRecords: OpeningStockRecord[];
   cidStockReceipts: CIDStockReceipt[];
+  finishedGoodsProductionReceipts?: FinishedGoodsProductionReceipt[];
   stockTransfers: StockTransfer[];
   stockIssueRecords: StockIssueRecord[];
   salesOrders: SalesOrder[];
   primaryReturnRecords: PrimaryReturnRecord[];
   stockAdjustmentRecords: StockAdjustmentRecord[];
+}
+
+function normalizeText(val?: string | number | null): string {
+  return String(val ?? '').trim().toLowerCase();
+}
+
+function stripWhPrefix(val?: string | number | null): string {
+  return normalizeText(val).replace(/^wh-/, '');
+}
+
+function stripProdPrefix(val?: string | number | null): string {
+  return normalizeText(val).replace(/^(fp-|prod-|p-)/, '');
+}
+
+function matchesWarehouseDirect(
+  recWhId: string | number | undefined | null,
+  recWhName: string | undefined | null,
+  targetWhId: string,
+  targetWhNameLower: string
+): boolean {
+  const rId = normalizeText(recWhId);
+  const tId = normalizeText(targetWhId);
+  const rName = normalizeText(recWhName);
+
+  if (rId && tId) {
+    if (rId === tId) return true;
+    const rStripped = stripWhPrefix(rId);
+    const tStripped = stripWhPrefix(tId);
+    if (rStripped && tStripped && rStripped === tStripped) return true;
+  }
+
+  if (rName && targetWhNameLower) {
+    if (
+      rName === targetWhNameLower ||
+      targetWhNameLower.includes(rName) ||
+      rName.includes(targetWhNameLower)
+    ) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+function matchesWarehouse(
+  recWhId: string | number | undefined | null,
+  recWhName: string | undefined | null,
+  targetWhId: string,
+  targetWhNameLower: string,
+  allWarehouses: Warehouse[] = [],
+  allowDefaultFirst = false
+): boolean {
+  if (matchesWarehouseDirect(recWhId, recWhName, targetWhId, targetWhNameLower)) {
+    return true;
+  }
+
+  const firstWarehouseId = allWarehouses[0]?.id;
+  if (allowDefaultFirst && firstWarehouseId && String(targetWhId) === String(firstWarehouseId)) {
+    const matchedAnyWarehouse = allWarehouses.some((w) =>
+      matchesWarehouseDirect(recWhId, recWhName, w.id, normalizeText(w.name))
+    );
+    if (!matchedAnyWarehouse) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+function matchesProduct(
+  recProdId: string | number | undefined | null,
+  recCode: string | undefined | null,
+  recModel: string | undefined | null,
+  recName: string | undefined | null,
+  prod: Product
+): boolean {
+  const tId = normalizeText(prod.id);
+  const tCode = normalizeText(prod.code);
+  const tModel = normalizeText(prod.model);
+  const tName = normalizeText(prod.name);
+
+  const rId = normalizeText(recProdId);
+  const rCode = normalizeText(recCode);
+  const rModel = normalizeText(recModel);
+  const rName = normalizeText(recName);
+
+  if (rId && tId) {
+    if (rId === tId) return true;
+    const rStripped = stripProdPrefix(rId);
+    const tStripped = stripProdPrefix(tId);
+    if (rStripped && tStripped && rStripped === tStripped) return true;
+  }
+
+  if (tCode && ((rCode && rCode === tCode) || (rModel && rModel === tCode) || (rId && rId === tCode))) {
+    return true;
+  }
+
+  if (tModel && ((rModel && rModel === tModel) || (rCode && rCode === tModel))) {
+    return true;
+  }
+
+  if (tName && rName && rName === tName) {
+    return true;
+  }
+
+  return false;
 }
 
 export function calculateInvoicedSalesDeduction(
@@ -77,7 +185,7 @@ export function calculateInvoicedSalesDeduction(
 
 /**
  * Computes current live finished goods stock (in units/pcs) for a specific product in a specific warehouse,
- * matching InventoryStockPage ledger rules (Opening + CID Receipts + Transfers In - Transfers Out - Issues - Invoiced Sales + Primary Returns + Adjustments).
+ * matching InventoryStockPage ledger rules (Opening + CID Receipts + FG Production Receipts + Transfers In - Transfers Out - Issues - Invoiced Sales + Primary Returns + Adjustments).
  */
 export function calculateProductWarehouseStock(
   warehouseId: string,
@@ -88,6 +196,7 @@ export function calculateProductWarehouseStock(
   const wh = (sources.warehouses || []).find((w) => String(w.id) === String(warehouseId));
   if (!prod || !wh) return 0;
 
+  const allWarehouses = sources.warehouses || [];
   const whNameLower = (wh.name || '').trim().toLowerCase();
   const prodCodeLower = (prod.code || '').trim().toLowerCase();
   const prodNameLower = (prod.name || '').trim().toLowerCase();
@@ -95,50 +204,81 @@ export function calculateProductWarehouseStock(
   // 1. Opening stock
   const openingStock = (sources.openingStockRecords || [])
     .filter((rec: any) => {
-      const matchWh =
-        String(rec.warehouseId) === String(warehouseId) ||
-        (rec.warehouseName && rec.warehouseName.trim().toLowerCase() === whNameLower);
-      const matchProd =
-        String(rec.productId) === String(productId) ||
-        (rec.sku && rec.sku.trim().toLowerCase() === prodCodeLower) ||
-        (rec.productName && rec.productName.trim().toLowerCase() === prodNameLower);
+      const matchWh = matchesWarehouse(rec.warehouseId, rec.warehouseName, warehouseId, whNameLower, allWarehouses);
+      const matchProd = matchesProduct(rec.productId, rec.sku || rec.productCode, rec.model, rec.productName, prod);
       return matchWh && matchProd;
     })
     .reduce((sum: number, rec: any) => sum + (Number(rec.quantity) || 0), 0);
 
-  // 2. CID stock receipts
+  // 2. CID stock receipts (inward) + track MRRs that already have line items so we don't double-count FG production receipts
+  const cidMrrsWithItems = new Set<string>();
+  (sources.cidStockReceipts || []).forEach((receipt: any) => {
+    if (receipt.status === 'Rejected') return;
+    const mrr = normalizeText(receipt.mrrNumber);
+    const hasPositiveItem = (receipt.items || []).some(
+      (it: any) => (Number(it.receivedQty ?? it.quantity) || 0) > 0
+    );
+    if (mrr && hasPositiveItem) {
+      cidMrrsWithItems.add(mrr);
+    }
+  });
+
   const cidStock = (sources.cidStockReceipts || [])
     .filter((receipt: any) => {
-      const matchWh =
-        String(receipt.warehouseId) === String(warehouseId) ||
-        (receipt.warehouseName && receipt.warehouseName.trim().toLowerCase() === whNameLower);
+      const matchWh = matchesWarehouse(
+        receipt.warehouseId,
+        receipt.warehouseName,
+        warehouseId,
+        whNameLower,
+        allWarehouses,
+        true
+      );
       return matchWh && receipt.status !== 'Rejected';
     })
     .reduce((sum: number, receipt: any) => {
-      const matchingItems = (receipt.items || []).filter((item: any) => {
-        const itemProdId = String(item.productId || '');
-        const itemSku = (item.sku || item.productCode || '').trim().toLowerCase();
-        const itemName = (item.productName || '').trim().toLowerCase();
-        return (
-          itemProdId === String(productId) ||
-          (Boolean(prodCodeLower) && itemSku === prodCodeLower) ||
-          (Boolean(prodNameLower) && itemName === prodNameLower)
-        );
-      });
-      return sum + matchingItems.reduce((iSum: number, item: any) => iSum + (Number(item.receivedQty || item.quantity) || 0), 0);
+      const matchingItems = (receipt.items || []).filter((item: any) =>
+        matchesProduct(item.productId, item.sku || item.productCode, item.model, item.productName, prod)
+      );
+      return sum + matchingItems.reduce((iSum: number, item: any) => iSum + (Number(item.receivedQty ?? item.quantity) || 0), 0);
     }, 0);
+
+  // 2b. Finished Goods Production Receipts (fallback for FG receipts without a matching CID receipt item line)
+  const fgProductionStock = (sources.finishedGoodsProductionReceipts || [])
+    .filter((fgr: any) => {
+      if (fgr.status === 'Rejected') return false;
+      const receiptNo = normalizeText(fgr.receiptNumber);
+      if (receiptNo && cidMrrsWithItems.has(receiptNo)) return false;
+
+      const matchWh = matchesWarehouse(
+        fgr.warehouseId,
+        fgr.warehouseName,
+        warehouseId,
+        whNameLower,
+        allWarehouses,
+        true
+      );
+      const matchProd = matchesProduct(
+        fgr.productId,
+        fgr.productCode,
+        fgr.model,
+        fgr.productName,
+        prod
+      );
+      return matchWh && matchProd;
+    })
+    .reduce((sum: number, fgr: any) => sum + (Number(fgr.acceptedQty) || 0), 0);
 
   // 3. Stock Transfers IN (received at destination)
   const transfersIn = (sources.stockTransfers || [])
     .filter((t: any) => {
       const matchDest =
-        String(t.destWarehouseId || '') === String(warehouseId) ||
-        String(t.toWarehouseId || '') === String(warehouseId) ||
-        String(t.destinationWarehouseId || '') === String(warehouseId) ||
-        String(t.destination_warehouse_id || '') === String(warehouseId) ||
-        (t.destWarehouseName && t.destWarehouseName.trim().toLowerCase() === whNameLower) ||
-        (t.toWarehouseName && t.toWarehouseName.trim().toLowerCase() === whNameLower) ||
-        (t.destinationWarehouseName && t.destinationWarehouseName.trim().toLowerCase() === whNameLower);
+        matchesWarehouse(
+          t.destWarehouseId ?? t.toWarehouseId ?? t.destinationWarehouseId ?? t.destination_warehouse_id,
+          t.destWarehouseName ?? t.toWarehouseName ?? t.destinationWarehouseName,
+          warehouseId,
+          whNameLower,
+          allWarehouses
+        );
 
       const isReceived =
         t.status === 'Received' ||
@@ -151,13 +291,10 @@ export function calculateProductWarehouseStock(
     .reduce((sum: number, t: any) => {
       if (t.items && t.items.length > 0) {
         const matchingItems = t.items.filter((item: any) => {
-          const itemProdId = String(item.productId || '');
-          const itemSku = (item.sku || item.productCode || '').trim().toLowerCase();
           const itemName = (item.productName || '').trim().toLowerCase();
           return (
-            itemProdId === String(productId) ||
-            (Boolean(prodCodeLower) && itemSku === prodCodeLower) ||
-            (Boolean(prodNameLower) && Boolean(itemName) && (itemName === prodNameLower || prodNameLower.includes(itemName) || itemName.includes(prodNameLower)))
+            matchesProduct(item.productId, item.sku || item.productCode, item.model, item.productName, prod) ||
+            (Boolean(prodNameLower) && Boolean(itemName) && (prodNameLower.includes(itemName) || itemName.includes(prodNameLower)))
           );
         });
         if (matchingItems.length > 0) {
@@ -165,13 +302,10 @@ export function calculateProductWarehouseStock(
         }
       }
 
-      const tProdId = String(t.productId || '');
-      const tSku = (t.productCode || t.sku || '').trim().toLowerCase();
       const tName = (t.productName || '').trim().toLowerCase();
       const matchProd =
-        tProdId === String(productId) ||
-        (Boolean(prodCodeLower) && tSku === prodCodeLower) ||
-        (Boolean(prodNameLower) && Boolean(tName) && (tName === prodNameLower || prodNameLower.includes(tName) || tName.includes(prodNameLower)));
+        matchesProduct(t.productId, t.productCode || t.sku, t.model, t.productName, prod) ||
+        (Boolean(prodNameLower) && Boolean(tName) && (prodNameLower.includes(tName) || tName.includes(prodNameLower)));
 
       if (matchProd) {
         return sum + (Number(t.quantity || t.totalQuantity) || 0);
@@ -182,12 +316,13 @@ export function calculateProductWarehouseStock(
   // 4. Stock Transfers OUT
   const transfersOut = (sources.stockTransfers || [])
     .filter((t: any) => {
-      const matchSrc =
-        String(t.sourceWarehouseId || '') === String(warehouseId) ||
-        String(t.fromWarehouseId || '') === String(warehouseId) ||
-        String(t.source_warehouse_id || '') === String(warehouseId) ||
-        (t.sourceWarehouseName && t.sourceWarehouseName.trim().toLowerCase() === whNameLower) ||
-        (t.fromWarehouseName && t.fromWarehouseName.trim().toLowerCase() === whNameLower);
+      const matchSrc = matchesWarehouse(
+        t.sourceWarehouseId ?? t.fromWarehouseId ?? t.source_warehouse_id,
+        t.sourceWarehouseName ?? t.fromWarehouseName,
+        warehouseId,
+        whNameLower,
+        allWarehouses
+      );
 
       const isDeductible =
         t.status === 'Received' ||
@@ -202,13 +337,10 @@ export function calculateProductWarehouseStock(
     .reduce((sum: number, t: any) => {
       if (t.items && t.items.length > 0) {
         const matchingItems = t.items.filter((item: any) => {
-          const itemProdId = String(item.productId || '');
-          const itemSku = (item.sku || item.productCode || '').trim().toLowerCase();
           const itemName = (item.productName || '').trim().toLowerCase();
           return (
-            itemProdId === String(productId) ||
-            (Boolean(prodCodeLower) && itemSku === prodCodeLower) ||
-            (Boolean(prodNameLower) && Boolean(itemName) && (itemName === prodNameLower || prodNameLower.includes(itemName) || itemName.includes(prodNameLower)))
+            matchesProduct(item.productId, item.sku || item.productCode, item.model, item.productName, prod) ||
+            (Boolean(prodNameLower) && Boolean(itemName) && (prodNameLower.includes(itemName) || itemName.includes(prodNameLower)))
           );
         });
         if (matchingItems.length > 0) {
@@ -216,13 +348,10 @@ export function calculateProductWarehouseStock(
         }
       }
 
-      const tProdId = String(t.productId || '');
-      const tSku = (t.productCode || t.sku || '').trim().toLowerCase();
       const tName = (t.productName || '').trim().toLowerCase();
       const matchProd =
-        tProdId === String(productId) ||
-        (Boolean(prodCodeLower) && tSku === prodCodeLower) ||
-        (Boolean(prodNameLower) && Boolean(tName) && (tName === prodNameLower || prodNameLower.includes(tName) || tName.includes(prodNameLower)));
+        matchesProduct(t.productId, t.productCode || t.sku, t.model, t.productName, prod) ||
+        (Boolean(prodNameLower) && Boolean(tName) && (prodNameLower.includes(tName) || tName.includes(prodNameLower)));
 
       if (matchProd) {
         return sum + (Number(t.quantity || t.totalQuantity) || 0);
@@ -232,24 +361,19 @@ export function calculateProductWarehouseStock(
 
   // 5. Stock Issues OUT
   const issuesOut = (sources.stockIssueRecords || [])
-    .filter((rec: any) => {
-      const matchWh =
-        String(rec.warehouseId) === String(warehouseId) ||
-        String(rec.sourceWarehouseId) === String(warehouseId) ||
-        (rec.warehouseName && rec.warehouseName.trim().toLowerCase() === whNameLower);
-      return matchWh;
-    })
+    .filter((rec: any) =>
+      matchesWarehouse(
+        rec.warehouseId ?? rec.sourceWarehouseId,
+        rec.warehouseName,
+        warehouseId,
+        whNameLower,
+        allWarehouses
+      )
+    )
     .reduce((sum: number, rec: any) => {
-      const matchingItems = (rec.items || []).filter((item: any) => {
-        const itemProdId = String(item.productId || '');
-        const itemSku = (item.sku || item.productCode || '').trim().toLowerCase();
-        const itemName = (item.productName || '').trim().toLowerCase();
-        return (
-          itemProdId === String(productId) ||
-          (Boolean(prodCodeLower) && itemSku === prodCodeLower) ||
-          (Boolean(prodNameLower) && itemName === prodNameLower)
-        );
-      });
+      const matchingItems = (rec.items || []).filter((item: any) =>
+        matchesProduct(item.productId, item.sku || item.productCode, item.model, item.productName, prod)
+      );
       return sum + matchingItems.reduce((iSum: number, item: any) => iSum + (Number(item.quantity) || 0), 0);
     }, 0);
 
@@ -281,6 +405,7 @@ export function calculateProductWarehouseStock(
   const netCalculated =
     openingStock +
     cidStock +
+    fgProductionStock +
     transfersIn -
     transfersOut -
     issuesOut -
