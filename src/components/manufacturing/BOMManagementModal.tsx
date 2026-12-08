@@ -9,6 +9,7 @@ import {
 import { Product, BOMDefinition, BOMItem, BOMRevision } from '../../types/erp';
 import { canViewBomExport, canViewBomUpload } from '../../types/pagePermissions';
 import { BOMExportModal } from './BOMExportModal';
+import * as XLSX from 'xlsx';
 
 interface BOMManagementModalProps {
   product: Product;
@@ -23,15 +24,22 @@ interface UploadDraftRow {
   matchedMaterialId: string;
   requiredQty: number | string;
   unit: string;
+  unitCostBDT: number | string;
+  hasExplicitRate?: boolean;
   expectedWastagePercent: number | string;
   notes: string;
+  category?: string;
   isMatched: boolean;
 }
 
 interface DraftBOMItem {
   materialId: string;
+  materialCode?: string;
+  materialName?: string;
   requiredQty: number | string;
   unit: string;
+  unitCostBDT?: number;
+  hasExplicitRate?: boolean;
   expectedWastagePercent: number | string;
   notes?: string;
 }
@@ -104,9 +112,15 @@ export const BOMManagementModal: React.FC<BOMManagementModalProps> = ({
   const [items, setItems] = useState<DraftBOMItem[]>(() => {
     if (initialItemsList && initialItemsList.length > 0) {
       return initialItemsList.map((it: any) => ({
-        materialId: it.materialId || (rawMaterials[0]?.id || ''),
+        materialId: it.materialId || '',
+        materialCode: it.materialCode || '',
+        materialName: it.materialName || '',
         requiredQty: it.requiredQty !== undefined && it.requiredQty !== null ? it.requiredQty : 1,
         unit: it.unit || 'PCS',
+        unitCostBDT:
+          it.unitCostBDT !== undefined && it.unitCostBDT !== null && it.unitCostBDT !== ''
+            ? Number(it.unitCostBDT)
+            : undefined,
         expectedWastagePercent: extractItemWastage(it),
         notes: it.notes || ''
       }));
@@ -114,8 +128,10 @@ export const BOMManagementModal: React.FC<BOMManagementModalProps> = ({
     return [
       {
         materialId: rawMaterials[0]?.id || '',
+        materialCode: rawMaterials[0]?.code || '',
+        materialName: rawMaterials[0]?.name || '',
         requiredQty: 4,
-        unit: 'PCS',
+        unit: rawMaterials[0]?.unit || 'PCS',
         expectedWastagePercent: 0,
         notes: 'Primary cells'
       }
@@ -155,13 +171,13 @@ export const BOMManagementModal: React.FC<BOMManagementModalProps> = ({
 
   const handleDownloadTemplate = () => {
     if (!canUploadBOM) return;
-    const headers = ['Material Code', 'Material Name', 'Required Qty', 'UOM', 'Wastage %', 'Notes'];
+    const headers = ['Material Code', 'Material Name', 'Required Qty', 'UOM', 'Unit Cost (BDT)', 'Wastage %', 'Notes'];
     const sampleRows = [
-      ['RM-CELL-001', 'LiFePO4 3.2V 105Ah Prismatic Cell', '16', 'PCS', '0.5', 'Grade-A cell matched'],
-      ['RM-BMS-001', 'Smart 16S 100A CAN/RS485 BMS Board', '1', 'PCS', '0.0', 'Pre-tested bench unit'],
-      ['RM-BUS-001', 'Nickel-Plated Copper Busbars', '15', 'PCS', '0.2', 'Laser-cut standard busbar'],
-      ['RM-CAS-001', '3U Rackmount Server Enclosure Sheet Metal', '1', 'PCS', '0.0', 'Custom powder coated'],
-      ['RM-CAB-001', 'Silicone 8AWG Flexible High-Temp Wire Cable', '3.5', 'MTR', '1.0', 'Flame retardant 200C'],
+      ['RM-CELL-001', 'LiFePO4 3.2V 105Ah Prismatic Cell', '16', 'PCS', '3200', '0.5', 'Grade-A cell matched'],
+      ['RM-BMS-001', 'Smart 16S 100A CAN/RS485 BMS Board', '1', 'PCS', '4500', '0.0', 'Pre-tested bench unit'],
+      ['RM-BUS-001', 'Nickel-Plated Copper Busbars', '15', 'PCS', '85', '0.2', 'Laser-cut standard busbar'],
+      ['RM-CAS-001', '3U Rackmount Server Enclosure Sheet Metal', '1', 'PCS', '6200', '0.0', 'Custom powder coated'],
+      ['RM-CAB-001', 'Silicone 8AWG Flexible High-Temp Wire Cable', '3.5', 'MTR', '420', '1.0', 'Flame retardant 200C'],
     ];
 
     const csvContent =
@@ -176,127 +192,427 @@ export const BOMManagementModal: React.FC<BOMManagementModalProps> = ({
     document.body.removeChild(link);
   };
 
-  const parseCSVContent = (text: string, filename?: string) => {
+  const parseDelimitedLine = (line: string, delimiter: string): string[] => {
+    const result: string[] = [];
+    let current = '';
+    let inQuotes = false;
+
+    for (let i = 0; i < line.length; i++) {
+      const ch = line[i];
+      if (ch === '"') {
+        if (inQuotes && line[i + 1] === '"') {
+          current += '"';
+          i++;
+        } else {
+          inQuotes = !inQuotes;
+        }
+      } else if (ch === delimiter && !inQuotes) {
+        result.push(current.trim());
+        current = '';
+      } else {
+        current += ch;
+      }
+    }
+    result.push(current.trim());
+    return result;
+  };
+
+  const parseDelimitedTextToRows = (text: string): string[][] => {
+    const rawLines = text
+      .replace(/^\uFEFF/, '')
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => l.length > 0);
+    if (rawLines.length === 0) return [];
+
+    // Detect delimiter using first few non-empty lines
+    const sample = rawLines.slice(0, 5).join('\n');
+    const tabCount = (sample.match(/\t/g) || []).length;
+    const commaCount = (sample.match(/,/g) || []).length;
+    const semiCount = (sample.match(/;/g) || []).length;
+    const delimiter =
+      tabCount > commaCount && tabCount >= semiCount
+        ? '\t'
+        : semiCount > commaCount
+        ? ';'
+        : ',';
+
+    return rawLines.map((line) => parseDelimitedLine(line, delimiter));
+  };
+
+  const parseNumericValue = (val: unknown): number | null => {
+    if (typeof val === 'number') {
+      return isNaN(val) || !isFinite(val) ? null : val;
+    }
+    const str = String(val ?? '').trim();
+    if (!str) return null;
+    const cleaned = str.replace(/,/g, '').replace(/[৳%]/g, '').replace(/\bBDT\b/gi, '').trim();
+    if (!cleaned) return null;
+    const num = Number(cleaned);
+    return isNaN(num) || !isFinite(num) ? null : num;
+  };
+
+  const parseRows2D = (rows: any[][], filename?: string) => {
     setUploadFileName(filename || 'Uploaded File');
     setUploadError(null);
 
-    const lines = text.split(/\r?\n/).map((l) => l.trim()).filter((l) => l.length > 0);
-    if (lines.length === 0) {
+    const normalizedRows = (rows || [])
+      .map((row) => (Array.isArray(row) ? row.map((cell) => String(cell ?? '').trim()) : []))
+      .filter((row) => row.some((cell) => cell.length > 0));
+
+    if (normalizedRows.length === 0) {
       setUploadError('The file content is empty.');
       return;
     }
 
-    let startIndex = 0;
-    const firstLine = lines[0].toLowerCase();
-    if (
-      firstLine.includes('code') ||
-      firstLine.includes('name') ||
-      firstLine.includes('material') ||
-      firstLine.includes('qty') ||
-      firstLine.includes('item')
-    ) {
-      startIndex = 1;
+    const detectHeaderColumns = (row: string[]) => {
+      let codeIdx = -1;
+      let nameIdx = -1;
+      let qtyIdx = -1;
+      let unitIdx = -1;
+      let wastageIdx = -1;
+      let rateIdx = -1;
+      let notesIdx = -1;
+      let categoryIdx = -1;
+
+      row.forEach((cell, idx) => {
+        const h = cell.toLowerCase().replace(/[_-]+/g, ' ').replace(/\s+/g, ' ').trim();
+        if (!h) return;
+
+        // Ignore product-level metadata columns from BOMExportModal
+        if (
+          h === 'product code' ||
+          h === 'product name' ||
+          h === 'product model' ||
+          h === 'hs code' ||
+          h === 'barcode' ||
+          h === 'bar code'
+        ) {
+          return;
+        }
+
+        if (
+          codeIdx === -1 &&
+          (h === 'material code' ||
+            h === 'rm code' ||
+            h === 'raw material code' ||
+            h === 'component code' ||
+            h === 'item code' ||
+            h === 'part code' ||
+            h === 'part no' ||
+            h === 'sku' ||
+            h === 'code')
+        ) {
+          codeIdx = idx;
+          return;
+        }
+
+        if (
+          nameIdx === -1 &&
+          (h === 'material name' ||
+            h === 'rm name' ||
+            h === 'raw material name' ||
+            h === 'raw material' ||
+            h === 'component name' ||
+            h === 'item name' ||
+            h === 'part name' ||
+            h === 'description' ||
+            h === 'material description' ||
+            h === 'particulars' ||
+            h === 'component' ||
+            h === 'name')
+        ) {
+          nameIdx = idx;
+          return;
+        }
+
+        if (
+          categoryIdx === -1 &&
+          (h === 'category / group' || h === 'category' || h === 'material category' || h === 'group')
+        ) {
+          categoryIdx = idx;
+          return;
+        }
+
+        if (
+          qtyIdx === -1 &&
+          (h === 'required qty per unit' ||
+            h === 'required qty' ||
+            h === 'req qty' ||
+            h === 'qty per unit' ||
+            h === 'quantity per unit' ||
+            h === 'bom qty' ||
+            h === 'net qty' ||
+            h === 'qty' ||
+            h === 'quantity' ||
+            h === 'req. qty')
+        ) {
+          qtyIdx = idx;
+          return;
+        }
+
+        if (
+          unitIdx === -1 &&
+          (h === 'unit (uom)' ||
+            h === 'uom' ||
+            h === 'unit of measure' ||
+            h === 'unit')
+        ) {
+          unitIdx = idx;
+          return;
+        }
+
+        if (
+          wastageIdx === -1 &&
+          (h.includes('wastage') || h.includes('scrap') || h.includes('tolerance %'))
+        ) {
+          wastageIdx = idx;
+          return;
+        }
+
+        if (
+          rateIdx === -1 &&
+          !h.includes('total') &&
+          !h.includes('amount') &&
+          (h === 'unit cost (bdt)' ||
+            h === 'unit cost' ||
+            h === 'unit rate' ||
+            h === 'unit price' ||
+            h === 'purchase rate' ||
+            h === 'standard cost' ||
+            h === 'rate (bdt)' ||
+            h === 'rate' ||
+            h === 'price' ||
+            h === 'cost' ||
+            h.includes('unit cost') ||
+            h.includes('unit rate') ||
+            h.includes('unit price'))
+        ) {
+          rateIdx = idx;
+          return;
+        }
+
+        if (
+          notesIdx === -1 &&
+          (h.includes('note') || h.includes('remark') || h.includes('spec'))
+        ) {
+          notesIdx = idx;
+        }
+      });
+
+      const score = [codeIdx, nameIdx, qtyIdx, unitIdx, wastageIdx, rateIdx, notesIdx].filter(
+        (i) => i !== -1
+      ).length;
+
+      return { codeIdx, nameIdx, qtyIdx, unitIdx, wastageIdx, rateIdx, notesIdx, categoryIdx, score };
+    };
+
+    let headerRowIndex = -1;
+    let headerMap = {
+      codeIdx: -1,
+      nameIdx: -1,
+      qtyIdx: -1,
+      unitIdx: -1,
+      wastageIdx: -1,
+      rateIdx: -1,
+      notesIdx: -1,
+      categoryIdx: -1,
+      score: 0,
+    };
+
+    const scanLimit = Math.min(normalizedRows.length, 10);
+    for (let r = 0; r < scanLimit; r++) {
+      const candidate = detectHeaderColumns(normalizedRows[r]);
+      if (
+        candidate.score >= 2 &&
+        (candidate.codeIdx !== -1 || candidate.nameIdx !== -1) &&
+        candidate.score > headerMap.score
+      ) {
+        headerMap = candidate;
+        headerRowIndex = r;
+      }
     }
 
+    const startIndex = headerRowIndex >= 0 ? headerRowIndex + 1 : 0;
     const parsed: UploadDraftRow[] = [];
 
-    for (let i = startIndex; i < lines.length; i++) {
-      const line = lines[i];
-      const regex = /(?:^|,)(?:"([^"]*(?:""[^"]*)*)"|([^,]*))/g;
-      const cols: string[] = [];
-      let match: RegExpExecArray | null;
-      while ((match = regex.exec(line)) !== null) {
-        let val = match[1] !== undefined ? match[1].replace(/""/g, '"') : match[2];
-        cols.push(val ? val.trim() : '');
-      }
-
+    for (let i = startIndex; i < normalizedRows.length; i++) {
+      const cols = normalizedRows[i];
       if (cols.length < 2) continue;
-
-      const col0 = cols[0] || '';
-      const col1 = cols[1] || '';
-      const col2 = cols[2] || '';
-      const col3 = cols[3] || '';
-      const col4 = cols[4] || '';
-      const col5 = cols[5] || '';
 
       let code = '';
       let name = '';
       let qty = 1;
       let unit = 'PCS';
-      let wastage = 0.5;
+      let wastage = 0;
+      let rateVal = 0;
+      let hasExplicitRate = false;
       let notes = '';
+      let category = '';
 
-      if (!isNaN(parseFloat(col1)) && isFinite(Number(col1))) {
-        name = col0;
-        qty = parseFloat(col1) || 1;
-        unit = col2 || 'PCS';
-        wastage = !isNaN(parseFloat(col3)) ? parseFloat(col3) : 0.5;
-        notes = col4 || col5 || '';
+      if (headerRowIndex >= 0) {
+        code = headerMap.codeIdx >= 0 ? (cols[headerMap.codeIdx] || '').trim() : '';
+        name = headerMap.nameIdx >= 0 ? (cols[headerMap.nameIdx] || '').trim() : '';
+        category = headerMap.categoryIdx >= 0 ? (cols[headerMap.categoryIdx] || '').trim() : '';
+
+        const parsedQty = headerMap.qtyIdx >= 0 ? parseNumericValue(cols[headerMap.qtyIdx]) : null;
+        qty = parsedQty !== null && parsedQty > 0 ? parsedQty : 1;
+
+        unit = headerMap.unitIdx >= 0 ? (cols[headerMap.unitIdx] || '').trim() || 'PCS' : 'PCS';
+
+        const parsedWastage = headerMap.wastageIdx >= 0 ? parseNumericValue(cols[headerMap.wastageIdx]) : null;
+        wastage = parsedWastage !== null && parsedWastage >= 0 ? parsedWastage : 0;
+
+        if (headerMap.rateIdx >= 0) {
+          const rawRateStr = (cols[headerMap.rateIdx] || '').trim();
+          const parsedRate = parseNumericValue(rawRateStr);
+          if (rawRateStr !== '' && parsedRate !== null && parsedRate >= 0) {
+            rateVal = Math.round(parsedRate * 10000) / 10000;
+            hasExplicitRate = true;
+          }
+        }
+
+        notes = headerMap.notesIdx >= 0 ? (cols[headerMap.notesIdx] || '').trim() : '';
       } else {
-        code = col0;
-        name = col1;
-        qty = !isNaN(parseFloat(col2)) ? parseFloat(col2) : 1;
-        unit = col3 || 'PCS';
-        wastage = !isNaN(parseFloat(col4)) ? parseFloat(col4) : 0.5;
-        notes = col5 || '';
+        // Fallback positional layout for headerless files
+        const col0 = cols[0] || '';
+        const col1 = cols[1] || '';
+        const col2 = cols[2] || '';
+        const col3 = cols[3] || '';
+        const col4 = cols[4] || '';
+        const col5 = cols[5] || '';
+        const col6 = cols[6] || '';
+
+        const col1Num = parseNumericValue(col1);
+        if (col1Num !== null) {
+          name = col0;
+          qty = col1Num > 0 ? col1Num : 1;
+          unit = col2 || 'PCS';
+          const col3Num = parseNumericValue(col3);
+          wastage = col3Num !== null && col3Num >= 0 ? col3Num : 0;
+          notes = col4 || col5 || '';
+        } else {
+          code = col0;
+          name = col1;
+          const col2Num = parseNumericValue(col2);
+          qty = col2Num !== null && col2Num > 0 ? col2Num : 1;
+          unit = col3 || 'PCS';
+          const col4Num = parseNumericValue(col4);
+          wastage = col4Num !== null && col4Num >= 0 ? col4Num : 0;
+          const col5Num = parseNumericValue(col5);
+          if (col6 && col5Num !== null && col5Num >= 0) {
+            rateVal = col5Num;
+            hasExplicitRate = true;
+            notes = col6;
+          } else {
+            notes = col5 || '';
+          }
+        }
       }
 
       const cleanCode = code.toLowerCase().trim();
       const cleanName = name.toLowerCase().trim();
 
-      const matched = (rawMaterials || []).find((rm) => {
-        const rmCode = rm.code.toLowerCase().trim();
-        const rmName = rm.name.toLowerCase().trim();
-        return (
-          (cleanCode && rmCode === cleanCode) ||
-          (cleanName && rmName === cleanName) ||
-          (cleanCode && rmName.includes(cleanCode)) ||
-          (cleanName && rmName.includes(cleanName)) ||
-          (cleanCode && rmCode.includes(cleanCode))
-        );
-      });
+      // Skip empty or BOMExportModal summary/placeholder rows
+      if (
+        (!cleanCode && !cleanName) ||
+        cleanCode === 'no_items' ||
+        cleanCode === 'total_summary' ||
+        cleanName === 'no bom components configured' ||
+        cleanName.startsWith('total bom') ||
+        cleanName === 'total' ||
+        cleanName === 'grand total' ||
+        cleanName === 'sub total' ||
+        cleanName === 'subtotal'
+      ) {
+        continue;
+      }
+
+      // Exact matching only: never use substring .includes() or fall back to rawMaterials[0],
+      // which previously mutated unrelated raw materials' codes, names, and rates.
+      let matched = undefined;
+      if (cleanCode) {
+        matched = (rawMaterials || []).find((rm) => rm.code.toLowerCase().trim() === cleanCode);
+      } else if (cleanName) {
+        matched = (rawMaterials || []).find((rm) => rm.name.toLowerCase().trim() === cleanName);
+      }
+
+      const resolvedUnit = unit || matched?.unit || 'PCS';
+      const resolvedRate = hasExplicitRate
+        ? rateVal
+        : matched?.lastPurchaseUnitCostBDT || matched?.standardCostBDT || 0;
 
       parsed.push({
         id: `draft-${i}-${Date.now()}-${Math.random()}`,
-        code: matched ? matched.code : (code || `RM-${(i + 1).toString().padStart(3, '0')}`),
-        name: matched ? matched.name : (name || code || `Raw Material Item ${i + 1}`),
-        matchedMaterialId: matched ? matched.id : (rawMaterials && rawMaterials[0] ? rawMaterials[0].id : ''),
+        code: matched ? matched.code : code || `RM-${(parsed.length + 1).toString().padStart(3, '0')}`,
+        name: matched ? matched.name : name || code || `Raw Material Item ${parsed.length + 1}`,
+        matchedMaterialId: matched ? matched.id : '',
         requiredQty: qty > 0 ? qty : 1,
-        unit: matched ? matched.unit : (unit || 'PCS'),
-        expectedWastagePercent: wastage >= 0 ? wastage : 0.5,
-        notes: notes,
+        unit: resolvedUnit,
+        unitCostBDT: resolvedRate,
+        hasExplicitRate,
+        expectedWastagePercent: wastage >= 0 ? wastage : 0,
+        notes,
+        category: category || undefined,
         isMatched: Boolean(matched),
       });
     }
 
     if (parsed.length === 0) {
-      setUploadError('Could not find valid rows in the CSV. Please check the template format.');
+      setUploadError('Could not find valid raw material rows in the file. Please check column headers and template format.');
     } else {
       setDraftRows(parsed);
     }
   };
 
+  const parseCSVContent = (text: string, filename?: string) => {
+    const rows = parseDelimitedTextToRows(text);
+    parseRows2D(rows, filename);
+  };
+
   const handleLoadSampleCSV = () => {
-    const sampleCSVText = `Material Code,Material Name,Required Qty,UOM,Wastage %,Notes
-RM-CELL-001,LiFePO4 3.2V 105Ah Prismatic Cell,16,PCS,0.5,Grade-A cell matched
-RM-BMS-001,Smart 16S 100A CAN/RS485 BMS Board,1,PCS,0.0,Pre-tested bench unit
-RM-BUS-001,Nickel-Plated Copper Busbars,15,PCS,0.2,Laser-cut standard busbar
-RM-CAS-001,3U Rackmount Server Enclosure Sheet Metal,1,PCS,0.0,Custom powder coated
-RM-CAB-001,Silicone 8AWG Flexible High-Temp Wire Cable,3.5,MTR,1.0,Flame retardant 200C`;
+    const sampleCSVText = `Material Code,Material Name,Required Qty,UOM,Unit Cost (BDT),Wastage %,Notes
+RM-CELL-001,LiFePO4 3.2V 105Ah Prismatic Cell,16,PCS,3200,0.5,Grade-A cell matched
+RM-BMS-001,Smart 16S 100A CAN/RS485 BMS Board,1,PCS,4500,0.0,Pre-tested bench unit
+RM-BUS-001,Nickel-Plated Copper Busbars,15,PCS,85,0.2,Laser-cut standard busbar
+RM-CAS-001,3U Rackmount Server Enclosure Sheet Metal,1,PCS,6200,0.0,Custom powder coated
+RM-CAB-001,Silicone 8AWG Flexible High-Temp Wire Cable,3.5,MTR,420,1.0,Flame retardant 200C`;
     parseCSVContent(sampleCSVText, 'sample_bom_raw_materials.csv');
+  };
+
+  const handleIncomingFile = async (file: File) => {
+    setUploadError(null);
+    const isExcel = /\.(xlsx|xls)$/i.test(file.name);
+
+    try {
+      if (isExcel) {
+        const buffer = await file.arrayBuffer();
+        const workbook = XLSX.read(new Uint8Array(buffer), { type: 'array' });
+        let selectedSheetRows: any[][] = [];
+        for (const sheetName of workbook.SheetNames) {
+          const sheet = workbook.Sheets[sheetName];
+          const rows = XLSX.utils.sheet_to_json<any[]>(sheet, { header: 1, defval: '' });
+          if (rows && rows.some((r) => Array.isArray(r) && r.some((c) => String(c ?? '').trim() !== ''))) {
+            selectedSheetRows = rows;
+            break;
+          }
+        }
+        parseRows2D(selectedSheetRows, file.name);
+      } else {
+        const text = await file.text();
+        parseCSVContent(text, file.name);
+      }
+    } catch (err: any) {
+      setUploadError(
+        err?.message || 'Failed to parse spreadsheet. Ensure a valid .xlsx, .xls, or .csv file.'
+      );
+    }
   };
 
   const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    const reader = new FileReader();
-    reader.onload = (event) => {
-      const text = event.target?.result as string;
-      if (text) {
-        parseCSVContent(text, file.name);
-      }
-    };
-    reader.readAsText(file);
+    void handleIncomingFile(file);
     e.target.value = '';
   };
 
@@ -305,65 +621,91 @@ RM-CAB-001,Silicone 8AWG Flexible High-Temp Wire Cable,3.5,MTR,1.0,Flame retarda
     setIsDragging(false);
     const file = e.dataTransfer.files?.[0];
     if (!file) return;
-    const reader = new FileReader();
-    reader.onload = (event) => {
-      const text = event.target?.result as string;
-      if (text) {
-        parseCSVContent(text, file.name);
-      }
-    };
-    reader.readAsText(file);
+    void handleIncomingFile(file);
   };
 
   const handleApplyUploadedMaterials = async () => {
     if (!canUploadBOM || draftRows.length === 0) return;
     setIsProcessingUpload(true);
+    setUploadError(null);
 
     try {
-      const resolvedItems: {
-        materialId: string;
-        requiredQty: number;
-        unit: string;
-        expectedWastagePercent: number;
-        notes?: string;
-      }[] = [];
+      const resolvedItems: DraftBOMItem[] = [];
+      const createdInBatch: { id: string; code: string; name: string; unit: string; rate: number }[] = [];
 
       for (const row of draftRows) {
         let finalMatId = row.matchedMaterialId;
+        let finalCode = row.code.trim();
+        let finalName = row.name.trim();
+        const rowRateNum = parseNumericValue(row.unitCostBDT);
+        const explicitRate = row.hasExplicitRate && rowRateNum !== null && rowRateNum >= 0 ? rowRateNum : undefined;
 
         if (!finalMatId) {
-          const found = (rawMaterials || []).find(
-            (rm) => rm.code.toLowerCase() === row.code.toLowerCase() || rm.name.toLowerCase() === row.name.toLowerCase()
+          const cleanRowCode = finalCode.toLowerCase();
+          const cleanRowName = finalName.toLowerCase();
+
+          const foundExisting = (rawMaterials || []).find((rm) =>
+            cleanRowCode
+              ? rm.code.toLowerCase().trim() === cleanRowCode
+              : rm.name.toLowerCase().trim() === cleanRowName
           );
-          if (found) {
-            finalMatId = found.id;
+          const foundInBatch = !foundExisting
+            ? createdInBatch.find((cm) =>
+                cleanRowCode
+                  ? cm.code.toLowerCase().trim() === cleanRowCode
+                  : cm.name.toLowerCase().trim() === cleanRowName
+              )
+            : undefined;
+
+          if (foundExisting) {
+            finalMatId = foundExisting.id;
+            finalCode = foundExisting.code;
+            finalName = foundExisting.name;
+          } else if (foundInBatch) {
+            finalMatId = foundInBatch.id;
+            finalCode = foundInBatch.code;
+            finalName = foundInBatch.name;
           } else if (addRawMaterial) {
+            const initialRate = rowRateNum !== null && rowRateNum >= 0 ? rowRateNum : 0;
             const res = await addRawMaterial({
-              code: row.code,
-              name: row.name,
-              category: 'Lithium Battery Assembly Parts',
+              code: finalCode,
+              name: finalName,
+              category: row.category || 'Lithium Battery Assembly Parts',
               unit: row.unit || 'PCS',
+              lastPurchaseUnitCostBDT: initialRate,
+              standardCostBDT: initialRate,
               reorderLevel: 10,
               minimumStock: 5,
               maximumStock: 500,
               status: 'Active',
-              notes: 'Auto-created from BOM Master CSV upload',
+              notes: 'Auto-created from BOM Master Excel/CSV upload',
             });
-            if (res && res.id) {
+            if (res && res.success && res.id) {
               finalMatId = res.id;
+              createdInBatch.push({
+                id: res.id,
+                code: finalCode,
+                name: finalName,
+                unit: row.unit || 'PCS',
+                rate: initialRate,
+              });
+            } else {
+              throw new Error(
+                res?.error || `Could not register new raw material "${finalName}" (${finalCode}).`
+              );
             }
           }
-        }
-
-        if (!finalMatId && rawMaterials && rawMaterials.length > 0) {
-          finalMatId = rawMaterials[0].id;
         }
 
         if (finalMatId) {
           resolvedItems.push({
             materialId: finalMatId,
+            materialCode: finalCode,
+            materialName: finalName,
             requiredQty: Number(row.requiredQty) || 1,
             unit: row.unit || 'PCS',
+            unitCostBDT: explicitRate !== undefined ? explicitRate : (rowRateNum ?? 0),
+            hasExplicitRate: row.hasExplicitRate,
             expectedWastagePercent: Number(row.expectedWastagePercent) || 0,
             notes: row.notes || '',
           });
@@ -394,8 +736,11 @@ RM-CAB-001,Silicone 8AWG Flexible High-Temp Wire Cable,3.5,MTR,1.0,Flame retarda
       ...prev,
       {
         materialId: firstRM?.id || '',
+        materialCode: firstRM?.code || '',
+        materialName: firstRM?.name || '',
         requiredQty: 1,
         unit: firstRM?.unit || 'PCS',
+        unitCostBDT: firstRM?.lastPurchaseUnitCostBDT || firstRM?.standardCostBDT || 0,
         expectedWastagePercent: 0,
         notes: ''
       }
@@ -414,7 +759,11 @@ RM-CAB-001,Silicone 8AWG Flexible High-Temp Wire Cable,3.5,MTR,1.0,Flame retarda
       return {
         ...item,
         materialId: matId,
-        unit: rm ? rm.unit : item.unit
+        materialCode: rm?.code || '',
+        materialName: rm?.name || '',
+        unit: rm ? rm.unit : item.unit,
+        unitCostBDT: rm ? (rm.lastPurchaseUnitCostBDT || rm.standardCostBDT || 0) : item.unitCostBDT,
+        hasExplicitRate: false,
       };
     }));
   };
@@ -448,7 +797,11 @@ RM-CAB-001,Silicone 8AWG Flexible High-Temp Wire Cable,3.5,MTR,1.0,Flame retarda
     }
 
     const bomItems: BOMItem[] = items.map(it => {
-      const rm = rawMaterials.find(m => m.id === it.materialId || m.code === it.materialId);
+      const rm = rawMaterials.find(
+        m =>
+          String(m.id) === String(it.materialId) ||
+          (it.materialCode && m.code.toLowerCase().trim() === it.materialCode.toLowerCase().trim())
+      );
       const rawWastage = it.expectedWastagePercent;
       const numWastage = typeof rawWastage === 'number' ? rawWastage : parseFloat(String(rawWastage));
       const validWastage = isNaN(numWastage) ? 0 : Math.max(0, Math.min(100, Math.round(numWastage * 100) / 100));
@@ -457,13 +810,18 @@ RM-CAB-001,Silicone 8AWG Flexible High-Temp Wire Cable,3.5,MTR,1.0,Flame retarda
       const numQty = typeof rawQty === 'number' ? rawQty : parseFloat(String(rawQty));
       const validQty = isNaN(numQty) || numQty <= 0 ? 1 : Math.round(numQty * 10000) / 10000;
 
+      const resolvedRate =
+        it.hasExplicitRate && it.unitCostBDT !== undefined
+          ? Number(it.unitCostBDT) || 0
+          : (rm?.lastPurchaseUnitCostBDT || rm?.standardCostBDT || it.unitCostBDT || 0);
+
       return {
-        materialId: it.materialId,
-        materialCode: rm?.code || it.materialId,
-        materialName: rm?.name || 'Raw Material',
+        materialId: rm?.id || it.materialId,
+        materialCode: it.materialCode || rm?.code || it.materialId,
+        materialName: it.materialName || rm?.name || 'Raw Material',
         requiredQty: validQty,
-        unit: it.unit,
-        unitCostBDT: rm?.lastPurchaseUnitCostBDT || rm?.standardCostBDT || 0,
+        unit: it.unit || rm?.unit || 'PCS',
+        unitCostBDT: resolvedRate,
         expectedWastagePercent: validWastage,
         expected_wastage_percent: validWastage,
         wastagePercent: validWastage,
@@ -732,7 +1090,7 @@ RM-CAB-001,Silicone 8AWG Flexible High-Temp Wire Cable,3.5,MTR,1.0,Flame retarda
                             ))}
                             {!rawMaterials.some(m => String(m.id) === String(item.materialId)) && item.materialId && (
                               <option key={`rm-fallback-${item.materialId}`} value={item.materialId}>
-                                {item.materialId}
+                                {item.materialName || item.materialId}{item.materialCode ? ` (${item.materialCode})` : ''}
                               </option>
                             )}
                           </select>
@@ -1090,7 +1448,7 @@ RM-CAB-001,Silicone 8AWG Flexible High-Temp Wire Cable,3.5,MTR,1.0,Flame retarda
                 <input
                   type="file"
                   id="bom-raw-csv-file"
-                  accept=".csv,.txt,.tsv"
+                  accept=".xlsx,.xls,.csv,.txt,.tsv,text/csv,text/plain,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel"
                   onChange={handleFileUpload}
                   className="hidden"
                 />
@@ -1102,11 +1460,11 @@ RM-CAB-001,Silicone 8AWG Flexible High-Temp Wire Cable,3.5,MTR,1.0,Flame retarda
                     {uploadFileName ? (
                       <span className="text-emerald-600 dark:text-emerald-400">File Loaded: {uploadFileName}</span>
                     ) : (
-                      <span>Click to upload or drag &amp; drop BOM file</span>
+                      <span>Click to upload or drag &amp; drop Excel / CSV BOM file</span>
                     )}
                   </div>
                   <p className="text-[11px] text-slate-400">
-                    Supports .CSV, .TSV, or text files exported from Excel, ERP, or CAD BOM sheets
+                    Supports .XLSX, .XLS, .CSV, .TSV, or text files exported from Excel, ERP, or CAD BOM sheets
                   </p>
                 </label>
               </div>
@@ -1169,6 +1527,7 @@ RM-CAB-001,Silicone 8AWG Flexible High-Temp Wire Cable,3.5,MTR,1.0,Flame retarda
                           <th className="p-2">Material Match</th>
                           <th className="p-2 w-24 text-right">Required Qty</th>
                           <th className="p-2 w-16">UOM</th>
+                          <th className="p-2 w-24 text-right">Rate (BDT)</th>
                           <th className="p-2 w-20 text-right">Wastage %</th>
                           <th className="p-2">Notes</th>
                           <th className="p-2 text-center w-8"></th>
@@ -1189,11 +1548,14 @@ RM-CAB-001,Silicone 8AWG Flexible High-Temp Wire Cable,3.5,MTR,1.0,Flame retarda
                                 </div>
                               ) : (
                                 <div className="space-y-1">
-                                  <div className="flex items-center gap-1">
+                                  <div className="flex items-center gap-1 flex-wrap">
                                     <span className="font-semibold text-amber-600 dark:text-amber-400">
                                       {row.name}
                                     </span>
-                                    <span className="text-[10px] text-slate-400">({row.code})</span>
+                                    <span className="text-[10px] text-slate-500 font-mono">({row.code})</span>
+                                    <span className="text-[10px] text-blue-600 dark:text-blue-400 font-medium">
+                                      • New Material
+                                    </span>
                                   </div>
                                   <select
                                     value={row.matchedMaterialId}
@@ -1203,15 +1565,18 @@ RM-CAB-001,Silicone 8AWG Flexible High-Temp Wire Cable,3.5,MTR,1.0,Flame retarda
                                       setDraftRows(prev => prev.map((r, i) => i === idx ? {
                                         ...r,
                                         matchedMaterialId: val,
-                                        isMatched: true,
+                                        isMatched: Boolean(val),
                                         name: rm ? rm.name : r.name,
                                         code: rm ? rm.code : r.code,
                                         unit: rm ? rm.unit : r.unit,
+                                        unitCostBDT: r.hasExplicitRate
+                                          ? r.unitCostBDT
+                                          : (rm ? (rm.lastPurchaseUnitCostBDT || rm.standardCostBDT || 0) : r.unitCostBDT),
                                       } : r));
                                     }}
                                     className="w-full p-1 bg-amber-50/50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-800 rounded text-[11px]"
                                   >
-                                    <option value="">-- Match with Existing Material --</option>
+                                    <option value="">Create as New ({row.code}) or Match Existing...</option>
                                     {rawMaterials.map((rm, rmIdx) => (
                                       <option key={`draft-rm-${rm.id || rmIdx}-${rmIdx}`} value={rm.id}>
                                         {rm.name} ({rm.code})
@@ -1245,6 +1610,27 @@ RM-CAB-001,Silicone 8AWG Flexible High-Temp Wire Cable,3.5,MTR,1.0,Flame retarda
 
                             <td className="p-2 font-mono text-slate-600 dark:text-slate-400">
                               {row.unit}
+                            </td>
+
+                            <td className="p-2 text-right">
+                              <input
+                                type="text"
+                                inputMode="decimal"
+                                value={row.unitCostBDT === undefined ? '' : String(row.unitCostBDT)}
+                                onChange={(e) => {
+                                  const raw = e.target.value;
+                                  if (raw === '' || /^\d*\.?\d*$/.test(raw)) {
+                                    setDraftRows(prev => prev.map((r, i) => i === idx ? { ...r, unitCostBDT: raw, hasExplicitRate: true } : r));
+                                  }
+                                }}
+                                onBlur={(e) => {
+                                  const raw = String(e.target.value).trim();
+                                  const num = parseFloat(raw);
+                                  const cleanRate = isNaN(num) || num < 0 ? 0 : Math.round(num * 10000) / 10000;
+                                  setDraftRows(prev => prev.map((r, i) => i === idx ? { ...r, unitCostBDT: cleanRate, hasExplicitRate: true } : r));
+                                }}
+                                className="w-full p-1 text-right rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono text-xs focus:ring-1 focus:ring-blue-500 focus:outline-none"
+                              />
                             </td>
 
                             <td className="p-2 text-right">

@@ -3003,7 +3003,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         isRemoteSynced: false,
       };
     }
-    const id = `rm-${Date.now().toString().slice(-5)}`;
+    const id = `rm-${Date.now().toString().slice(-6)}-${Math.floor(100 + Math.random() * 900)}`;
     let defaultCode = materialData?.code?.trim();
     if (!defaultCode) {
       let maxNum = 0;
@@ -13286,7 +13286,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 return {
                   bom_id: bomId,
                   material_id: matId || 109,
-                  material_code: rm?.code || it.materialId || 'RM',
+                  material_code: it.materialCode || rm?.code || it.materialId || 'RM',
                   material_name: it.materialName || rm?.name || 'Raw Material',
                   unit: it.unit || rm?.unit || 'Pieces',
                   required_qty: Number(it.requiredQty) || 1,
@@ -13489,6 +13489,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               .filter((li: any) => Number(li.bom_id) === Number(row.id))
               .map((li: any) => ({
                 materialId: String(li.material_id),
+                materialCode: li.material_code || '',
                 materialName: li.material_name || '',
                 requiredQty: Number(li.required_qty) || 0,
                 unit: li.unit || 'Pieces',
