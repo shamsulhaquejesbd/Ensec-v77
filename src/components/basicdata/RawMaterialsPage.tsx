@@ -310,13 +310,24 @@ export const RawMaterialsPage: React.FC<RawMaterialsPageProps> = ({ onNavigate }
     setDeletingMaterial(null);
   };
 
+  // Helper to resolve authoritative available stock from persisted batches when present
+  const getEffectiveRmStock = (m: RawMaterial): number => {
+    const itemBatches = (inventoryBatches || []).filter(
+      (b) => b.materialId === m.id || b.materialCode === m.code
+    );
+    if (itemBatches.length > 0) {
+      return itemBatches.reduce((sum, b) => sum + Math.max(0, Number(b.availableQty) || 0), 0);
+    }
+    return Number(m.stockKushtia || 0);
+  };
+
   // KPI Calculations
-  const totalRawStockUnits = rawMaterials.reduce((sum, m) => sum + (m.stockKushtia || 0), 0);
+  const totalRawStockUnits = rawMaterials.reduce((sum, m) => sum + getEffectiveRmStock(m), 0);
   const totalValuationBDT = rawMaterials.reduce(
-    (sum, m) => sum + (m.stockKushtia || 0) * (m.lastPurchaseUnitCostBDT || 0),
+    (sum, m) => sum + getEffectiveRmStock(m) * (m.lastPurchaseUnitCostBDT || 0),
     0
   );
-  const lowStockItems = rawMaterials.filter((m) => (m.stockKushtia || 0) <= (m.reorderLevel || 0));
+  const lowStockItems = rawMaterials.filter((m) => getEffectiveRmStock(m) <= (m.reorderLevel || 0));
 
   // Filtered List
   const filteredMaterials = rawMaterials.filter((m) => {
@@ -332,10 +343,11 @@ export const RawMaterialsPage: React.FC<RawMaterialsPageProps> = ({ onNavigate }
     const matchesType = typeFilter === 'ALL' || (m.type || 'Local') === typeFilter;
 
     let matchesStock = true;
+    const effectiveStock = getEffectiveRmStock(m);
     if (stockFilter === 'LOW') {
-      matchesStock = (m.stockKushtia || 0) <= (m.reorderLevel || 0);
+      matchesStock = effectiveStock <= (m.reorderLevel || 0);
     } else if (stockFilter === 'ADEQUATE') {
-      matchesStock = (m.stockKushtia || 0) > (m.reorderLevel || 0);
+      matchesStock = effectiveStock > (m.reorderLevel || 0);
     }
 
     return matchesSearch && matchesCategory && matchesType && matchesStock;
@@ -1300,10 +1312,14 @@ export const RawMaterialsPage: React.FC<RawMaterialsPageProps> = ({ onNavigate }
                 </tr>
               ) : (
                 paginatedMaterials.map((rm, idx) => {
-                  const isLow = (rm.stockKushtia || 0) <= (rm.reorderLevel || 0);
                   const itemBatches = (inventoryBatches || []).filter(
                     (b) => b.materialId === rm.id || b.materialCode === rm.code
                   );
+                  const effectiveStock =
+                    itemBatches.length > 0
+                      ? itemBatches.reduce((sum, b) => sum + Math.max(0, Number(b.availableQty) || 0), 0)
+                      : Number(rm.stockKushtia || 0);
+                  const isLow = effectiveStock <= (rm.reorderLevel || 0);
                   const batchRates = Array.from(new Set(itemBatches.map((b) => b.unitPurchaseRate)));
 
                   return (
@@ -1352,7 +1368,7 @@ export const RawMaterialsPage: React.FC<RawMaterialsPageProps> = ({ onNavigate }
                             isLow ? 'text-red-600 dark:text-red-400' : 'text-slate-900 dark:text-white'
                           }`}
                         >
-                          {(rm.stockKushtia || 0).toLocaleString()}
+                          {effectiveStock.toLocaleString()}
                         </span>
                       </td>
 

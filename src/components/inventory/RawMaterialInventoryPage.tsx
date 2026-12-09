@@ -28,7 +28,11 @@ export const RawMaterialInventoryPage: React.FC = () => {
     warehouses,
     uoms,
     formatCurrency,
-    reconcileAllRawMaterialBatches
+    reconcileAllRawMaterialBatches,
+    refreshInventoryBatches,
+    refreshInventoryMovements,
+    refreshRawMaterials,
+    refreshMaterialIssues
   } = useERP();
 
   // Granular Security Permissions
@@ -65,21 +69,28 @@ export const RawMaterialInventoryPage: React.FC = () => {
   });
   const [sortAsc, setSortAsc] = useState<boolean>(false);
 
-  // Purge any residual local/session memory keys for Raw Material Inventory on mount
+  // Purge residual local/session memory keys and pull latest live database records on mount
   useEffect(() => {
-    if (typeof window === 'undefined') return;
-    const keysToPurge = [
-      'ensec_rm_carton_rates',
-      'ensec_raw_materials',
-      'ensec_inventory_batches',
-      'ensec_inventory_movements',
-      'ensec_raw_material_receipts',
-      'ensec_material_issues',
-    ];
-    keysToPurge.forEach((key) => {
-      try { localStorage.removeItem(key); } catch {}
-      try { sessionStorage.removeItem(key); } catch {}
-    });
+    if (typeof window !== 'undefined') {
+      const keysToPurge = [
+        'ensec_rm_carton_rates',
+        'ensec_raw_materials',
+        'ensec_inventory_batches',
+        'ensec_inventory_movements',
+        'ensec_raw_material_receipts',
+        'ensec_material_issues',
+      ];
+      keysToPurge.forEach((key) => {
+        try { localStorage.removeItem(key); } catch {}
+        try { sessionStorage.removeItem(key); } catch {}
+      });
+    }
+    Promise.allSettled([
+      refreshInventoryBatches?.(),
+      refreshInventoryMovements?.(),
+      refreshRawMaterials?.(),
+      refreshMaterialIssues?.(),
+    ]);
   }, []);
 
   // Custom carton packaging rates (UOM divisor) held in runtime state only (no local/session storage)
@@ -171,35 +182,51 @@ export const RawMaterialInventoryPage: React.FC = () => {
     return 'bg-slate-100 text-slate-800 dark:bg-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-600';
   };
 
-  // Combine recorded inventoryBatches with auto-reconciled batches & historical material issue quantities
+  // Combine recorded inventoryBatches with opening batches ONLY for materials that have no persisted batches yet
   const allEffectiveBatches = useMemo(() => {
-    const existingBatchesAvailMap = new Map<string, number>();
+    const rmById = new Map<string, string>();
+    const rmByCode = new Map<string, string>();
+    const rmByName = new Map<string, string>();
+    rawMaterials.forEach(rm => {
+      if (!rm.code) return;
+      const canon = rm.code.trim().toUpperCase();
+      rmByCode.set(canon, canon);
+      if (rm.id) rmById.set(String(rm.id).trim().toUpperCase(), canon);
+      if (rm.name) rmByName.set(rm.name.trim().toUpperCase(), canon);
+    });
+
+    const resolveCanonKey = (matCode?: string, matId?: string, matName?: string): string => {
+      const c = (matCode || '').trim().toUpperCase();
+      if (c && rmByCode.has(c)) return rmByCode.get(c)!;
+      const i = String(matId || '').trim().toUpperCase();
+      if (i && rmById.has(i)) return rmById.get(i)!;
+      if (i && rmByCode.has(i)) return rmByCode.get(i)!;
+      const n = (matName || '').trim().toUpperCase();
+      if (n && rmByName.has(n)) return rmByName.get(n)!;
+      return c || i || n;
+    };
+
     const existingBatchesIssuedMap = new Map<string, number>();
     const existingBatchesCountMap = new Map<string, number>();
 
     inventoryBatches.forEach(b => {
-      const code = b.materialCode?.trim().toUpperCase();
-      if (code) {
-        existingBatchesAvailMap.set(code, (existingBatchesAvailMap.get(code) || 0) + (Number(b.availableQty) || 0));
-        existingBatchesIssuedMap.set(code, (existingBatchesIssuedMap.get(code) || 0) + (Number(b.issuedQty) || 0));
-        existingBatchesCountMap.set(code, (existingBatchesCountMap.get(code) || 0) + 1);
+      const canon = resolveCanonKey(b.materialCode, b.materialId, b.materialName);
+      if (canon) {
+        existingBatchesIssuedMap.set(canon, (existingBatchesIssuedMap.get(canon) || 0) + (Number(b.issuedQty) || 0));
+        existingBatchesCountMap.set(canon, (existingBatchesCountMap.get(canon) || 0) + 1);
       }
     });
 
-    // Aggregate issued quantities recorded in Material Issues per material (matched by code, id, or name)
-    const orderedIssuedByCode = new Map<string, number>();
-    const orderedIssuedById = new Map<string, number>();
-    const orderedIssuedByName = new Map<string, number>();
+    // Aggregate issued quantities recorded in Material Issues per canonical material key (without double-counting)
+    const orderedIssuedByCanon = new Map<string, number>();
     (materialIssues || []).forEach(mi => {
       (mi.items || []).forEach(it => {
         const qty = Number(it.issuedQty) || 0;
         if (qty <= 0) return;
-        const cKey = (it.materialCode || '').trim().toUpperCase();
-        const iKey = String(it.materialId || '').trim().toUpperCase();
-        const nKey = (it.materialName || '').trim().toUpperCase();
-        if (cKey) orderedIssuedByCode.set(cKey, (orderedIssuedByCode.get(cKey) || 0) + qty);
-        if (iKey) orderedIssuedById.set(iKey, (orderedIssuedById.get(iKey) || 0) + qty);
-        if (nKey) orderedIssuedByName.set(nKey, (orderedIssuedByName.get(nKey) || 0) + qty);
+        const canon = resolveCanonKey(it.materialCode, it.materialId, it.materialName);
+        if (canon) {
+          orderedIssuedByCanon.set(canon, (orderedIssuedByCanon.get(canon) || 0) + qty);
+        }
       });
     });
 
@@ -209,63 +236,61 @@ export const RawMaterialInventoryPage: React.FC = () => {
     rawMaterials.forEach(rm => {
       if (!rm.code) return;
       const codeKey = rm.code.trim().toUpperCase();
-      const idKey = String(rm.id || '').trim().toUpperCase();
-      const nameKey = (rm.name || '').trim().toUpperCase();
 
-      const currentBatchAvail = existingBatchesAvailMap.get(codeKey) || 0;
       const currentBatchIssued = existingBatchesIssuedMap.get(codeKey) || 0;
       const currentBatchCount = existingBatchesCountMap.get(codeKey) || 0;
       const totalStock = Number(rm.stockKushtia ?? rm.totalAvailableStock ?? 0);
 
-      const totalOrderedIssued =
-        orderedIssuedByCode.get(codeKey) ??
-        orderedIssuedById.get(idKey) ??
-        orderedIssuedByName.get(nameKey) ??
-        0;
+      const totalOrderedIssued = orderedIssuedByCanon.get(codeKey) ?? 0;
       const untrackedIssuedQty = Math.max(0, totalOrderedIssued - currentBatchIssued);
 
-      // If raw material has uploaded stock exceeding recorded batches or unbatched issued qty
-      if (totalStock > currentBatchAvail || (currentBatchCount === 0 && untrackedIssuedQty > 0)) {
-        const delta = Math.max(0, totalStock - currentBatchAvail);
-        synthesizedBatches.push({
-          id: `batch-auto-${rm.code}`,
-          batchNumber: `RM-BATCH-INIT-${rm.code}`,
-          batchBarcode: rm.barcode || `BC-INIT-${rm.code}`,
-          materialId: rm.id,
-          materialCode: rm.code,
-          materialName: rm.name,
-          unit: rm.unit || 'Pieces',
-          supplierId: rm.preferredSupplier || '',
-          supplierName: rm.preferredSupplier || 'Initial Stock (Bulk Excel Upload)',
-          purchaseDate: rm.createdAt ? rm.createdAt.substring(0, 10) : new Date().toISOString().substring(0, 10),
-          unitPurchaseRate: Number(rm.lastPurchaseUnitCostBDT || rm.standardCostBDT || 0),
-          receivedQty: delta + untrackedIssuedQty,
-          issuedQty: untrackedIssuedQty,
-          availableQty: delta,
-          warehouseId: 'WH-KUSHTIA',
-          warehouseName: 'Kushtia Warehouse',
-          status: delta > 0 ? 'Active' : 'Depleted',
-          grnRef: 'BULK-UPLOAD-STOCK',
-          remarks: 'Auto-reconciled from Bulk Excel upload stock',
-          createdAt: rm.createdAt || new Date().toISOString(),
-          updatedAt: new Date().toISOString(),
-        });
-      } else if (currentBatchCount > 0 && untrackedIssuedQty > 0) {
-        // Material already has persisted batches, attribute any unpersisted historical issue FIFO for accurate display
+      if (currentBatchCount === 0) {
+        // Material has NO persisted batches yet: synthesize an opening batch only if stock > 0 or unbatched issues exist
+        if (totalStock > 0 || untrackedIssuedQty > 0) {
+          const effectiveAvail = Math.max(0, totalStock);
+          synthesizedBatches.push({
+            id: `batch-auto-${rm.code}`,
+            batchNumber: `RM-BATCH-INIT-${rm.code}`,
+            batchBarcode: rm.barcode || `BC-INIT-${rm.code}`,
+            materialId: rm.id,
+            materialCode: rm.code,
+            materialName: rm.name,
+            unit: rm.unit || 'Pieces',
+            supplierId: rm.preferredSupplier || '',
+            supplierName: rm.preferredSupplier || 'Initial Stock (Bulk Excel Upload)',
+            purchaseDate: rm.createdAt ? rm.createdAt.substring(0, 10) : new Date().toISOString().substring(0, 10),
+            unitPurchaseRate: Number(rm.lastPurchaseUnitCostBDT || rm.standardCostBDT || 0),
+            receivedQty: effectiveAvail + untrackedIssuedQty,
+            issuedQty: untrackedIssuedQty,
+            availableQty: effectiveAvail,
+            warehouseId: 'WH-KUSHTIA',
+            warehouseName: 'Kushtia Warehouse',
+            status: effectiveAvail > 0 ? 'Active' : 'Depleted',
+            grnRef: 'BULK-UPLOAD-STOCK',
+            remarks: 'Auto-reconciled from Bulk Excel upload stock',
+            createdAt: rm.createdAt || new Date().toISOString(),
+            updatedAt: new Date().toISOString(),
+          });
+        }
+      } else if (untrackedIssuedQty > 0) {
+        // Material already has persisted batches: deduct any unpersisted historical issue delta FIFO so availableQty & issuedQty stay accurate
         let remaining = untrackedIssuedQty;
         const candidateIndices = effectivePersistedBatches
           .map((b, idx) => ({ b, idx }))
-          .filter(({ b }) => (b.materialCode || '').trim().toUpperCase() === codeKey)
+          .filter(({ b }) => resolveCanonKey(b.materialCode, b.materialId, b.materialName) === codeKey)
           .sort((a, b) => new Date(a.b.purchaseDate || '2026-01-01').getTime() - new Date(b.b.purchaseDate || '2026-01-01').getTime());
 
         for (const { b, idx } of candidateIndices) {
           if (remaining <= 0) break;
           const room = Math.max(0, Number(b.availableQty) || 0);
-          const allocate = candidateIndices.length === 1 ? remaining : Math.min(room, remaining);
+          const allocate = Math.min(room, remaining);
           if (allocate > 0) {
+            const newAvail = Math.max(0, room - allocate);
             effectivePersistedBatches[idx] = {
               ...b,
               issuedQty: (Number(b.issuedQty) || 0) + allocate,
+              availableQty: newAvail,
+              status: newAvail <= 0 ? 'Depleted' : b.status,
             };
             remaining -= allocate;
           }
@@ -276,13 +301,13 @@ export const RawMaterialInventoryPage: React.FC = () => {
     return [...effectivePersistedBatches, ...synthesizedBatches];
   }, [inventoryBatches, rawMaterials, materialIssues]);
 
-  // Check how many raw materials have uploaded stock waiting for permanent database batch sync
+  // Check how many raw materials have uploaded stock with no persisted batches yet
   const missingBatchMaterialsCount = useMemo(() => {
-    const existingBatchesMap = new Map<string, number>();
+    const existingBatchesCountMap = new Map<string, number>();
     inventoryBatches.forEach(b => {
       const code = b.materialCode?.trim().toUpperCase();
       if (code) {
-        existingBatchesMap.set(code, (existingBatchesMap.get(code) || 0) + (Number(b.availableQty) || 0));
+        existingBatchesCountMap.set(code, (existingBatchesCountMap.get(code) || 0) + 1);
       }
     });
 
@@ -290,9 +315,9 @@ export const RawMaterialInventoryPage: React.FC = () => {
     rawMaterials.forEach(rm => {
       if (!rm.code) return;
       const codeKey = rm.code.trim().toUpperCase();
-      const currentBatchStock = existingBatchesMap.get(codeKey) || 0;
+      const batchCount = existingBatchesCountMap.get(codeKey) || 0;
       const totalStock = Number(rm.stockKushtia ?? rm.totalAvailableStock ?? 0);
-      if (totalStock > currentBatchStock) {
+      if (batchCount === 0 && totalStock > 0) {
         count++;
       }
     });
@@ -1490,7 +1515,12 @@ export const RawMaterialInventoryPage: React.FC = () => {
                   </tr>
                 ) : (
                   filteredMovements.map(m => {
-                    const isInward = m.movementType === 'RECEIPT';
+                    const qtyVal = Number(m.quantity) || 0;
+                    const isInward =
+                      m.movementType === 'RECEIPT' ||
+                      m.movementType === 'INITIAL' ||
+                      m.movementType === 'RETURN' ||
+                      (m.movementType === 'ADJUSTMENT' && qtyVal >= 0);
                     return (
                       <tr key={m.id} className="hover:bg-slate-50/50 dark:hover:bg-slate-700/50 transition">
                         <td className="px-4 py-3.5 text-xs text-slate-500 dark:text-slate-400 whitespace-nowrap">
@@ -1501,7 +1531,7 @@ export const RawMaterialInventoryPage: React.FC = () => {
                           <span className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-semibold ${
                             isInward
                               ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-900/30 dark:text-emerald-400'
-                              : m.movementType === 'ISSUE'
+                              : m.movementType === 'ISSUE' || m.movementType === 'PRODUCTION_CONSUMPTION'
                                 ? 'bg-amber-100 text-amber-800 dark:bg-amber-900/30 dark:text-amber-400'
                                 : 'bg-slate-100 text-slate-700 dark:bg-slate-700 dark:text-slate-300'
                           }`}>
@@ -1521,7 +1551,7 @@ export const RawMaterialInventoryPage: React.FC = () => {
 
                         <td className="px-4 py-3.5 text-right font-mono font-semibold">
                           <span className={isInward ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600 dark:text-amber-400'}>
-                            {isInward ? '+' : '-'}{m.quantity}
+                            {isInward ? '+' : '-'}{Math.abs(qtyVal)}
                           </span>
                         </td>
 

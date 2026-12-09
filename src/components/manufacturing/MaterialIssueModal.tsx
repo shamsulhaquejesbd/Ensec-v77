@@ -186,10 +186,9 @@ export const MaterialIssueModal: React.FC<MaterialIssueModalProps> = ({
 
     const realFactoryStock = getMaterialStock(rm);
     const totalActiveBatchesStock = activeBatches.reduce((acc, b) => acc + (Number(b.availableQty) || 0), 0);
-    const unbatchedAvailable = Math.max(0, realFactoryStock - totalActiveBatchesStock);
 
-    // Accurate available stock: reflects true warehouse inventory or active batch stock
-    const actualAvailable = realFactoryStock > 0 ? realFactoryStock : totalActiveBatchesStock;
+    // Accurate available stock: persisted batch sum is authoritative whenever batches exist
+    const actualAvailable = matchingBatches.length > 0 ? totalActiveBatchesStock : realFactoryStock;
     const matCodeClean = (rm?.code || String(materialId)).trim();
     const initBatchId = `batch-init-${matCodeClean}`;
     const initBatchNumber = realFactoryStock > 0 ? `RM-BATCH-INIT-${matCodeClean}` : `${poBatchNumber}-${matCodeClean}`;
@@ -207,17 +206,17 @@ export const MaterialIssueModal: React.FC<MaterialIssueModalProps> = ({
       supplierName: rm?.preferredSupplier || 'Kushtia Factory Store',
       purchaseDate: order.date || order.manufacturingDate || new Date().toISOString().substring(0, 10),
       unitPurchaseRate: unitRate,
-      receivedQty: unbatchedAvailable > 0 ? unbatchedAvailable : actualAvailable,
+      receivedQty: actualAvailable,
       issuedQty: 0,
-      availableQty: unbatchedAvailable > 0 ? unbatchedAvailable : actualAvailable,
+      availableQty: actualAvailable,
       warehouseId: 'WH-KUSHTIA',
       warehouseName: 'Kushtia Assembly Plant',
-      status: (unbatchedAvailable > 0 || actualAvailable > 0) ? 'Active' : 'Depleted',
+      status: actualAvailable > 0 ? 'Active' : 'Depleted',
     };
 
     const allBatches: InventoryBatch[] = [...activeBatches];
     const hasInitBatchAlready = matchingBatches.some((b) => b.batchNumber === initBatchNumber);
-    if ((unbatchedAvailable > 0 || activeBatches.length === 0) && !hasInitBatchAlready) {
+    if (matchingBatches.length === 0 && !hasInitBatchAlready) {
       allBatches.push(initBatch);
     }
     depletedBatches.forEach((b) => {

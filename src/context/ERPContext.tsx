@@ -3134,6 +3134,51 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
   };
 
+  const syncRawMaterialStockToSupabase = async (
+    sb: any,
+    targetId: number | null,
+    targetCode: string | undefined,
+    exactStock: number,
+    extraFields: Record<string, any> = {}
+  ) => {
+    const safeStock = Math.max(0, Number(exactStock) || 0);
+    const roundedStock = Math.max(0, Math.round(safeStock));
+    const basePayload: Record<string, any> = {};
+    Object.entries(extraFields).forEach(([k, v]) => {
+      if (v !== undefined) basePayload[k] = v;
+    });
+    const payload: Record<string, any> = {
+      ...basePayload,
+      stock_kushtia: safeStock,
+      updated_at: new Date().toISOString(),
+    };
+
+    const runUpdate = async (p: Record<string, any>) => {
+      if (targetId !== null) {
+        return sb.from('raw_materials').update(p).eq('id', targetId);
+      }
+      if (targetCode) {
+        return sb.from('raw_materials').update(p).eq('code', targetCode);
+      }
+      return { error: null };
+    };
+
+    let { error } = await runUpdate(payload);
+    if (
+      error &&
+      safeStock !== roundedStock &&
+      (error.code === '22P02' ||
+        error.message?.toLowerCase().includes('integer') ||
+        error.message?.toLowerCase().includes('invalid input syntax'))
+    ) {
+      const retryRes = await runUpdate({ ...payload, stock_kushtia: roundedStock });
+      error = retryRes.error;
+    }
+    if (error) {
+      console.warn('Supabase raw_materials stock update warning:', error.message);
+    }
+  };
+
   const updateRawMaterial = async (
     materialId: string,
     updates: Partial<RawMaterial>
@@ -3210,6 +3255,21 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           const retryRes = await retryQuery;
           error = retryRes.error;
         }
+        if (
+          error &&
+          payload.stock_kushtia !== undefined &&
+          Number(payload.stock_kushtia) !== Math.round(Number(payload.stock_kushtia)) &&
+          (error.code === '22P02' ||
+            error.message?.toLowerCase().includes('integer') ||
+            error.message?.toLowerCase().includes('invalid input syntax'))
+        ) {
+          payload.stock_kushtia = Math.max(0, Math.round(Number(payload.stock_kushtia)));
+          const retryQuery = isNumeric
+            ? sb.from('raw_materials').update(payload).eq('id', Number(materialId))
+            : sb.from('raw_materials').update(payload).eq('code', materialId);
+          const retryRes = await retryQuery;
+          error = retryRes.error;
+        }
         if (error) {
           console.error('Failed to update raw material in Supabase:', error);
           return { success: false, error: error.message };
@@ -3276,6 +3336,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     });
 
     const newItems: RawMaterial[] = [];
+    const updatedTouchedItems: RawMaterial[] = [];
     const updatedItems: RawMaterial[] = [...rawMaterials];
     const supabasePayloadsToUpsert: any[] = [];
 
@@ -3293,6 +3354,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               ...item,
               id: existing.id,
             };
+            updatedTouchedItems.push(updatedItems[updatedIdx]);
             updatedCount++;
             supabasePayloadsToUpsert.push({
               code: item.code.trim(),
@@ -3357,9 +3419,24 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     if (sb && supabasePayloadsToUpsert.length > 0) {
       try {
-        const { error } = await sb
+        let { error } = await sb
           .from('raw_materials')
           .upsert(supabasePayloadsToUpsert, { onConflict: 'code' });
+        if (
+          error &&
+          (error.code === '22P02' ||
+            error.message?.toLowerCase().includes('integer') ||
+            error.message?.toLowerCase().includes('invalid input syntax'))
+        ) {
+          const roundedPayloads = supabasePayloadsToUpsert.map((row) => ({
+            ...row,
+            stock_kushtia: Math.max(0, Math.round(Number(row.stock_kushtia) || 0)),
+          }));
+          const retryRes = await sb
+            .from('raw_materials')
+            .upsert(roundedPayloads, { onConflict: 'code' });
+          error = retryRes.error;
+        }
         if (error) {
           console.warn('Supabase bulk upsert raw_materials warning:', error.message);
         } else {
@@ -3370,8 +3447,8 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
     }
 
-    // Auto-create and sync batches for materials with stock > 0
-    await createBatchesForStockDelta([...updatedItems, ...newItems]);
+    // Auto-create opening batches only for materials actually touched by this import
+    await createBatchesForStockDelta([...updatedTouchedItems, ...newItems], { onlyWhenNoBatchesExist: false });
 
     return { success: true, createdCount, updatedCount };
   };
@@ -3389,10 +3466,13 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       standardCostBDT?: number;
       preferredSupplier?: string;
       [key: string]: any;
-    }>
+    }>,
+    options?: { onlyWhenNoBatchesExist?: boolean }
   ): Promise<InventoryBatch[]> => {
+    const onlyWhenNoBatchesExist = options?.onlyWhenNoBatchesExist ?? true;
     const existingBatchesAvailMap = new Map<string, number>();
     const existingBatchesIssuedMap = new Map<string, number>();
+    const existingBatchesCountMap = new Map<string, number>();
     const existingBatchNums = new Set<string>();
     const existingBatchBarcodes = new Set<string>();
 
@@ -3401,6 +3481,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (c) {
         existingBatchesAvailMap.set(c, (existingBatchesAvailMap.get(c) || 0) + (Number(b.availableQty) || 0));
         existingBatchesIssuedMap.set(c, (existingBatchesIssuedMap.get(c) || 0) + (Number(b.issuedQty) || 0));
+        existingBatchesCountMap.set(c, (existingBatchesCountMap.get(c) || 0) + 1);
       }
       if (b.batchNumber) existingBatchNums.add(b.batchNumber.trim().toLowerCase());
       if (b.batchBarcode) existingBatchBarcodes.add(b.batchBarcode.trim().toLowerCase());
@@ -3430,12 +3511,16 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const codeKey = m.code.trim().toUpperCase();
       const targetStock = Number(m.stockKushtia ?? 0);
       const currentBatchStock = existingBatchesAvailMap.get(codeKey) || 0;
+      const currentBatchCount = existingBatchesCountMap.get(codeKey) || 0;
+      if (onlyWhenNoBatchesExist && currentBatchCount > 0) {
+        continue;
+      }
       const delta = targetStock - currentBatchStock;
       const recordedIssued = existingBatchesIssuedMap.get(codeKey) || 0;
       const orderedIssued = totalOrderedIssuedByCode.get(codeKey) || 0;
-      const untrackedIssued = Math.max(0, orderedIssued - recordedIssued);
+      const untrackedIssued = currentBatchCount === 0 ? Math.max(0, orderedIssued - recordedIssued) : 0;
 
-      if (delta > 0 || (recordedIssued === 0 && currentBatchStock === 0 && untrackedIssued > 0)) {
+      if (delta > 0 || (currentBatchCount === 0 && untrackedIssued > 0)) {
         const effectiveAvail = Math.max(0, delta);
         const effectiveReceived = effectiveAvail + untrackedIssued;
         const seq = counter++;
@@ -9889,28 +9974,34 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           }
         }
 
-        // 5. CRITICAL: Update raw_materials table stock in Supabase!
+        // 5. CRITICAL: Update raw_materials table stock in Supabase using authoritative batch sums!
         for (const item of processedItems) {
           const targetRm = rawMaterials.find(
             (m) => String(m.id) === String(item.materialId) || m.code === item.materialCode
           );
-          const currentStock = Number(targetRm?.stockKushtia || 0);
-          const newStock = currentStock + Number(item.receivedQty || 0);
+          const existingMatBatches = inventoryBatches.filter(
+            (b) =>
+              (targetRm && (String(b.materialId) === String(targetRm.id) || b.materialCode === targetRm.code)) ||
+              (item.materialCode && b.materialCode === item.materialCode)
+          );
+          const baseStock =
+            existingMatBatches.length > 0
+              ? existingMatBatches.reduce((sum, b) => sum + Math.max(0, Number(b.availableQty) || 0), 0)
+              : Number(targetRm?.stockKushtia || 0);
+          const newStock = baseStock + Number(item.receivedQty || 0);
           const targetId = targetRm && /^\d+$/.test(String(targetRm.id))
             ? Number(targetRm.id)
             : (/^\d+$/.test(String(item.materialId)) ? Number(item.materialId) : null);
 
-          const rmUpdatePayload: any = {
-            stock_kushtia: newStock,
-            last_purchase_unit_cost_bdt: Number(item.unitPurchaseRate) || undefined,
-            updated_at: new Date().toISOString(),
-          };
-
-          if (targetId !== null) {
-            await sb.from('raw_materials').update(rmUpdatePayload).eq('id', targetId);
-          } else if (item.materialCode || targetRm?.code) {
-            await sb.from('raw_materials').update(rmUpdatePayload).eq('code', item.materialCode || targetRm?.code);
-          }
+          await syncRawMaterialStockToSupabase(
+            sb,
+            targetId,
+            item.materialCode || targetRm?.code,
+            newStock,
+            {
+              last_purchase_unit_cost_bdt: Number(item.unitPurchaseRate) || undefined,
+            }
+          );
         }
 
         await refreshRawMaterials();
@@ -10236,15 +10327,22 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
     }
 
-    // Deduct aggregated issued quantities from rawMaterials stock in React state & compute Supabase targets
+    // Sync rawMaterials stock in React state & compute Supabase targets from authoritative batch balances
     const rmStockUpdatesForSupabase: { id: number | null; code: string; newStock: number }[] = [];
     if (totalDeductedByMatCode.size > 0) {
       const updatedRms = rawMaterials.map((r) => {
         const key = (r.code || '').trim().toUpperCase();
         const deducted = totalDeductedByMatCode.get(key) || 0;
         if (deducted <= 0) return r;
-        const newKushtia = Math.max(0, Number(r.stockKushtia || 0) - deducted);
-        const newTotal = Math.max(0, Number(r.totalAvailableStock ?? r.stockKushtia ?? 0) - deducted);
+        const matBatches = updatedBatches.filter((b) => isBatchForMaterial(b, String(r.id), r.code, r.name));
+        const newKushtia =
+          matBatches.length > 0
+            ? matBatches.reduce((sum, b) => sum + Math.max(0, Number(b.availableQty) || 0), 0)
+            : Math.max(0, Number(r.stockKushtia || 0) - deducted);
+        const newTotal =
+          matBatches.length > 0
+            ? newKushtia
+            : Math.max(0, Number(r.totalAvailableStock ?? r.stockKushtia ?? 0) - deducted);
         rmStockUpdatesForSupabase.push({
           id: /^\d+$/.test(String(r.id)) ? Number(r.id) : null,
           code: r.code,
@@ -10547,14 +10645,15 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               status: batch.status || (Number(batch.availableQty) <= 0 ? 'Depleted' : 'Active'),
               updated_at: new Date().toISOString(),
             };
-            if (/^\d+$/.test(String(batch.id))) {
-              await sb.from('inventory_batches').update(batchPayload).eq('id', Number(batch.id));
-            } else {
-              await sb
-                .from('inventory_batches')
-                .update(batchPayload)
-                .eq('batch_number', batch.batchNumber)
-                .eq('material_code', batch.materialCode);
+            const batchRes = /^\d+$/.test(String(batch.id))
+              ? await sb.from('inventory_batches').update(batchPayload).eq('id', Number(batch.id))
+              : await sb
+                  .from('inventory_batches')
+                  .update(batchPayload)
+                  .eq('batch_number', batch.batchNumber)
+                  .eq('material_code', batch.materialCode);
+            if (batchRes?.error) {
+              console.warn('Supabase modified inventory_batches update warning:', batchRes.error.message);
             }
           } catch (mbEx) {
             console.warn('Supabase modified inventory_batches sync notice:', mbEx);
@@ -10593,18 +10692,10 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           }
         }
 
-        // 7. Deduct aggregated raw_materials stock in Supabase database
+        // 7. Sync aggregated raw_materials stock in Supabase database (handles integer columns safely)
         for (const rmUpd of rmStockUpdatesForSupabase) {
           try {
-            const updateData = {
-              stock_kushtia: rmUpd.newStock,
-              updated_at: new Date().toISOString(),
-            };
-            if (rmUpd.id !== null) {
-              await sb.from('raw_materials').update(updateData).eq('id', rmUpd.id);
-            } else if (rmUpd.code) {
-              await sb.from('raw_materials').update(updateData).eq('code', rmUpd.code);
-            }
+            await syncRawMaterialStockToSupabase(sb, rmUpd.id, rmUpd.code, rmUpd.newStock);
           } catch {}
         }
       } catch (dbErr: any) {
@@ -11095,19 +11186,18 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           }
         }
 
-        // D. Update raw_materials stock in Supabase database
+        // D. Update raw_materials stock in Supabase database using authoritative batch sums
         for (const adj of stockAdjustments) {
           try {
             const targetId = /^\d+$/.test(String(adj.material.id)) ? Number(adj.material.id) : null;
-            const updatePayload: any = {
-              stock_kushtia: adj.newStock,
-              updated_at: new Date().toISOString(),
-            };
-            if (targetId !== null) {
-              await sb.from('raw_materials').update(updatePayload).eq('id', targetId);
-            } else if (adj.material.code) {
-              await sb.from('raw_materials').update(updatePayload).eq('code', adj.material.code);
-            }
+            const matBatches = updatedBatches.filter((b) =>
+              isBatchForMaterial(b, String(adj.material.id), adj.material.code, adj.material.name)
+            );
+            const effectiveNewStock =
+              matBatches.length > 0
+                ? matBatches.reduce((sum, b) => sum + Math.max(0, Number(b.availableQty) || 0), 0)
+                : adj.newStock;
+            await syncRawMaterialStockToSupabase(sb, targetId, adj.material.code, effectiveNewStock);
           } catch (rmErr) {
             console.warn('Supabase raw_materials stock update notice:', rmErr);
           }
@@ -11170,14 +11260,15 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               status: batch.status || (Number(batch.availableQty) <= 0 ? 'Depleted' : 'Active'),
               updated_at: new Date().toISOString(),
             };
-            if (/^\d+$/.test(String(batch.id))) {
-              await sb.from('inventory_batches').update(batchPayload).eq('id', Number(batch.id));
-            } else {
-              await sb
-                .from('inventory_batches')
-                .update(batchPayload)
-                .eq('batch_number', batch.batchNumber)
-                .eq('material_code', batch.materialCode);
+            const batchRes = /^\d+$/.test(String(batch.id))
+              ? await sb.from('inventory_batches').update(batchPayload).eq('id', Number(batch.id))
+              : await sb
+                  .from('inventory_batches')
+                  .update(batchPayload)
+                  .eq('batch_number', batch.batchNumber)
+                  .eq('material_code', batch.materialCode);
+            if (batchRes?.error) {
+              console.warn('Supabase inventory_batches update warning:', batchRes.error.message);
             }
           } catch (bErr) {
             console.warn('Supabase inventory_batches update notice:', bErr);
